@@ -12,3 +12,4 @@ webdriver-manager
 playwright
 cryptography
 certifi
+scrapy>=2.19,<3

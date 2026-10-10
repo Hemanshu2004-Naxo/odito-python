@@ -106,8 +106,16 @@ class Config:
     
     def _extract_db_name_from_uri(self) -> str:
         """Extract database name from MongoDB URI"""
+        # An explicit MONGO_DB_NAME wins and must match the Node backend's
+        # MONGO_DB_NAME. Otherwise a URI with no /dbname path makes Node fall
+        # back to "test" while this fallback is "odito_dev" — the two services
+        # then silently read/write different databases.
+        explicit = os.getenv('MONGO_DB_NAME')
+        if explicit:
+            return explicit
+
         uri = os.getenv('MONGODB_URI')
-        
+
         # Remove query parameters first
         if '?' in uri:
             uri = uri.split('?')[0]
@@ -117,7 +125,9 @@ class Config:
             path_parts = uri.split('/')
             if len(path_parts) > 3 and path_parts[3]:
                 return path_parts[3]
-        
+
+        print("⚠️  MONGODB_URI has no database name and MONGO_DB_NAME is not set — defaulting to 'odito_dev'. "
+              "The Node backend defaults to 'test' in this situation; set the same MONGO_DB_NAME in both services.")
         return 'odito_dev'
     
     def get(self, key_path: str, default=None):

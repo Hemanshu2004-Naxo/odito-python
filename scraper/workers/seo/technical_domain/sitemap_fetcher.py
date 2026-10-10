@@ -1,6 +1,7 @@
 """Sitemap.xml fetcher for domain-level technical data collection."""
 
 import requests
+from scraper.shared.proxy import requests_support as proxy_http
 import random
 import time
 import re
@@ -69,7 +70,7 @@ def fetch_sitemap(domain: str) -> dict:
                     "Cache-Control": "max-age=0"
                 }
                 
-                response = requests.get(sitemap_url, headers=headers, timeout=10, allow_redirects=True)
+                response = proxy_http.get(sitemap_url, headers=headers, timeout=10, allow_redirects=True)
                 
                 if response.status_code == 200:
                     content = response.text
@@ -160,7 +161,7 @@ def fetch_sitemap(domain: str) -> dict:
             
             for sitemap_url in all_sitemap_urls[:3]:  # Try first 3 found
                 try:
-                    response = requests.get(sitemap_url, headers=headers, timeout=10, allow_redirects=True)
+                    response = proxy_http.get(sitemap_url, headers=headers, timeout=10, allow_redirects=True)
                     if response.status_code == 200:
                         content = response.text
                         

@@ -9,7 +9,7 @@ import requests
 from bs4 import BeautifulSoup
 
 # Local imports
-from .fetcher import fetch_html, validate_html_integrity, InvalidHtmlContentError
+from .fetcher import fetch_html, validate_html_integrity, InvalidHtmlContentError, FetchFailedError
 from .seo import (
     extract_head_and_meta_data, extract_social_media_data,
     extract_internationalization_data, extract_visual_branding_data,
@@ -157,6 +157,15 @@ def _classify_fetch_exception(e: Exception) -> dict:
             f"http_status={diag.get('http_status')}"
         )
         return {"failure_type": "INVALID_HTML_RESPONSE", "error_message": msg[:500]}
+
+    # FetchFailedError = every engine in the fallback chain failed. Classify by the
+    # ROOT cause (normally the Requests failure: DNS / SSL / timeout / ...) so the
+    # failure_type vocabulary is unchanged, and carry every layer's reason in the
+    # message so nothing is hidden behind the last engine's error.
+    if isinstance(e, FetchFailedError):
+        classified = _classify_fetch_exception(e.primary_error) if e.primary_error is not None             else {"failure_type": "UNEXPECTED_EXCEPTION"}
+        classified["error_message"] = e.summary()[:500]
+        return classified
 
     # SSLError is a ConnectionError subclass in requests — must check first.
     if isinstance(e, requests.exceptions.SSLError):

@@ -63,6 +63,14 @@ def _log(level, msg):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Lifespan context manager for startup/shutdown hooks"""
+    try:
+        from scraper.shared.proxy import get_proxy_manager
+        _log('INFO', f'Proxy layer: {"ENABLED" if get_proxy_manager().enabled else "disabled (direct connections)"}')
+    except Exception as e:
+        # A broken PROXY_* configuration must stop the worker, not silently fall back to the server's own IP.
+        _log('ERROR', f'Invalid proxy configuration: {e}')
+        raise
+
     asyncio.create_task(poll_for_jobs())
     _log('INFO', 'Job polling started')
 
@@ -81,6 +89,21 @@ async def lifespan(app: FastAPI):
         _log('INFO', 'Browser pool closed')
     except Exception as e:
         _log('WARN', f'Error closing browser pool: {e}')
+
+    try:
+        from scraper.shared.proxy import get_proxy_manager
+        from scraper.shared.proxy.relay import shutdown_relays
+        get_proxy_manager().flush()
+        shutdown_relays()
+    except Exception as e:
+        _log('WARN', f'Error closing proxy layer: {e}')
+
+    try:
+        from scraper.shared.scrapy_fallback import shutdown_scrapy_fallback
+        shutdown_scrapy_fallback()
+        _log('INFO', 'Scrapy fallback worker closed')
+    except Exception as e:
+        _log('WARN', f'Error closing Scrapy fallback worker: {e}')
 
 app = FastAPI(lifespan=lifespan)
 
@@ -339,6 +362,19 @@ def normalize_job_to_model(job: dict, job_type: str):
         return job
 
 async def process_claimed_job(job):
+    """Process a claimed job inside its project's proxy scope.
+
+    Every outbound request to a target website made on behalf of this job (any engine, any thread
+    that was handed the scope with submit_in_scope) resolves to the project's one stable proxy.
+    No effect when PROXY_ENABLED is off. The scope is always reset, so a job running inline on the
+    poller's event loop cannot leak its project into the next job.
+    """
+    from scraper.shared.proxy import project_scope
+    with project_scope(job.get('project_id') or job.get('projectId')):
+        await _process_claimed_job(job)
+
+
+async def _process_claimed_job(job):
     """Process a claimed job using existing logic"""
     try:
         job_id = str(job['_id'])

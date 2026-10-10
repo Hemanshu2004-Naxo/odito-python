@@ -11,6 +11,7 @@ NO scoring logic. NO rule evaluation. NO parsing validation.
 import os
 import re
 import requests
+from scraper.shared.proxy import requests_support as proxy_http
 from scraper.workers.seo.technical_domain.robots_fetcher import fetch_robots
 from scraper.workers.seo.technical_domain.sitemap_fetcher import fetch_sitemap
 from scraper.workers.seo.technical_domain.llms_fetcher import fetch_llms_txt
@@ -175,7 +176,7 @@ def execute_technical_domain(job):
         try:
             homepage_url = https_redirect_result.get("final_url") or domain_with_protocol
             print(f"[STEP 6.5] Fetching homepage HTML for framework detection | url={homepage_url}")
-            resp = requests.get(
+            resp = proxy_http.get(
                 homepage_url,
                 timeout=10,
                 headers={"User-Agent": "Mozilla/5.0 (compatible; OditoBot/1.0)"},

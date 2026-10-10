@@ -170,6 +170,7 @@ from fastapi import HTTPException
 from pydantic import BaseModel, HttpUrl
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from scraper.shared.proxy import submit_in_scope
 
 from bson.objectid import ObjectId
 
@@ -788,7 +789,7 @@ def execute_link_discovery(job: LinkDiscoveryJob):
 
             # Submit all tasks
 
-            futures = [executor.submit(fetch_and_extract_links, internal_url) for internal_url in all_internal_urls]
+            futures = [submit_in_scope(executor, fetch_and_extract_links, internal_url) for internal_url in all_internal_urls]
 
             
 

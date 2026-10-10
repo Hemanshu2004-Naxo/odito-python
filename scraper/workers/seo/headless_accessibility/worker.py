@@ -26,6 +26,7 @@ from db import seo_page_data
 from scraper.shared.url_selector import get_top_urls
 from scraper.shared.http_client import get_http_client
 from scraper.shared.perf_tracker import PerformanceTracker, WorkerTimingContext
+from scraper.shared.proxy import get_proxy_manager, record_exception, record_response
 from scraper.shared.dom_stability import (
     wait_for_dom_stable,
     wait_for_critical_hydration,
@@ -220,12 +221,17 @@ async def _scan_single_url(browser, url, semaphore, perf_ctx=None, timeout_ms=30
             try:
                 # --- Context creation ---
                 with tracker.stage("context_creation"):
+                    # This worker drives a real browser at the customer's site (HTML + every subresource),
+                    # so it must present the project's proxy IP like the rest of the audit. Per-context, so
+                    # the job's single shared browser is untouched. None = direct (proxies disabled).
+                    proxy = get_proxy_manager().get_proxy()
                     context = await browser.new_context(
                         viewport={"width": 1366, "height": 768},
                         ignore_https_errors=True,
                         user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
                         locale="en-US",
-                        timezone_id="America/New_York"
+                        timezone_id="America/New_York",
+                        **({"proxy": proxy.playwright_config()} if proxy is not None else {}),
                     )
                     page = await context.new_page()
                     page.set_default_timeout(SELECTOR_TIMEOUT)
@@ -244,11 +250,13 @@ async def _scan_single_url(browser, url, semaphore, perf_ctx=None, timeout_ms=30
                         )
                         status_code = response.status if response else 0
                         result["statusCode"] = status_code
+                        record_response(proxy, status_code, None, url)
                     except asyncio.TimeoutError:
                         result["error"] = f"Navigation timeout on attempt {attempt}"
                         raise
                     except Exception as nav_err:
                         result["error"] = f"Navigation failed: {str(nav_err)}"
+                        record_exception(proxy, nav_err, url)
                         raise
 
                 # --- Smart DOM stabilization (replaces hardcoded 5s + 3s waits) ---

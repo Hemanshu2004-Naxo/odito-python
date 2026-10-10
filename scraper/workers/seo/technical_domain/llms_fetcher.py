@@ -1,6 +1,7 @@
 """llms.txt fetcher for AI crawler visibility analysis."""
 
 import requests
+from scraper.shared.proxy import requests_support as proxy_http
 import random
 import time
 import re
@@ -126,7 +127,7 @@ def fetch_llms_txt(domain: str) -> dict:
                     "Cache-Control": "max-age=0"
                 }
                 
-                response = requests.get(llms_url, headers=headers, timeout=10, allow_redirects=True)
+                response = proxy_http.get(llms_url, headers=headers, timeout=10, allow_redirects=True)
                 
                 print(f"[LLMS_TXT] Status: {response.status_code}")
                 

@@ -2,6 +2,7 @@
 
 import xml.etree.ElementTree as ET
 import requests
+from scraper.shared.proxy import requests_support as proxy_http
 import re
 import time
 import random
@@ -56,7 +57,7 @@ def parse_sitemap_recursive(sitemap_url: str, max_depth: int = 3, current_depth:
         # Add retry logic for rate limiting
         max_retries = 3
         for attempt in range(max_retries):
-            response = requests.get(sitemap_url, headers=headers, timeout=10, allow_redirects=True)
+            response = proxy_http.get(sitemap_url, headers=headers, timeout=10, allow_redirects=True)
             
             if response.status_code == 200:
                 break

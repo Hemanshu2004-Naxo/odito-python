@@ -1,6 +1,7 @@
 """HTTPS redirect checker for domain-level technical data collection."""
 
 import requests
+from scraper.shared.proxy import requests_support as proxy_http
 import random
 from urllib.parse import urlparse
 from config.config import USER_AGENTS
@@ -36,7 +37,7 @@ def check_https_redirect(hostname: str) -> dict:
         }
         
         # Perform the request WITHOUT automatically following redirects
-        response = requests.get(
+        response = proxy_http.get(
             http_url, 
             headers=headers, 
             timeout=10, 
@@ -67,7 +68,7 @@ def check_https_redirect(hostname: str) -> dict:
             
             # Follow the redirect
             try:
-                response = requests.get(
+                response = proxy_http.get(
                     redirect_url,
                     headers=headers,
                     timeout=10,

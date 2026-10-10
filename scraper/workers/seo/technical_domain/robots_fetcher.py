@@ -1,6 +1,7 @@
 """Robots.txt fetcher for domain-level technical data collection."""
 
 import requests
+from scraper.shared.proxy import requests_support as proxy_http
 import random
 import time
 from urllib.parse import urlparse
@@ -66,7 +67,7 @@ def fetch_robots(domain: str) -> dict:
                     "Cache-Control": "max-age=0"
                 }
                 
-                response = requests.get(robots_url, headers=headers, timeout=10, allow_redirects=True)
+                response = proxy_http.get(robots_url, headers=headers, timeout=10, allow_redirects=True)
                 
                 if response.status_code == 200:
                     result.update({

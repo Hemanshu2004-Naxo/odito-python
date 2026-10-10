@@ -1,4 +1,12 @@
-"""HTTP fetching and Selenium rendering functionality."""
+"""HTTP fetching with a multi-layer fallback chain.
+
+    Requests -> Playwright -> Selenium -> Scrapy -> final failure
+
+``fetch_html()`` keeps its historical 5-tuple contract; ``fetch_html_ex()``
+returns the richer ``FetchResult`` (adds ``method`` and per-engine attempts).
+See ``fetch_support.py`` for the failure policy, stats and log format and
+``scrapy_fallback.py`` for the last-resort Scrapy layer.
+"""
 
 import os
 import re
@@ -52,6 +60,17 @@ except ImportError:
 # Local imports
 from config.config import USER_AGENTS
 from .utils import get_domain
+from .fetch_support import (
+    METHOD_REQUESTS, METHOD_PLAYWRIGHT, METHOD_SELENIUM, METHOD_SCRAPY,
+    SELENIUM_FALLBACK_ENABLED, SCRAPY_FALLBACK_ENABLED, FETCH_CHAIN_BUDGET_SECONDS, MIN_STAGE_SECONDS,
+    FetchAttempt, FetchResult, FetchFailedError, Deadline,
+    status_requires_fallback, classify_failure_reason, log_fetch_event, safe_url, scrub_text,
+    _fetch_stats, get_fetch_stats, reset_fetch_stats,
+)
+from .scrapy_fallback import fetch_html_scrapy, SCRAPY_AVAILABLE
+from .proxy import Outcome, current_project_id, get_proxy_manager, record_exception, record_response
+from .proxy.classify import classify_exception
+from .proxy import requests_support as proxy_http
 
 # Suppress BeautifulSoup XML parsing warnings
 warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
@@ -291,7 +310,7 @@ def probe_rendering_need(url: str, timeout: int = 10) -> bool:
             "User-Agent": _get_request_ua(),
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         }
-        res = _session.get(url, headers=headers, timeout=timeout, allow_redirects=True)
+        res = proxy_http.get(url, session=_session, headers=headers, timeout=timeout, allow_redirects=True)
         html = res.text
         soup = BeautifulSoup(html, "lxml")
 
@@ -470,13 +489,18 @@ def detect_js_framework_early(html_snippet: str, resp_headers: dict = None) -> s
     return None
 
 
-def fetch_html_playwright(url: str, timeout: int = 30, user_agent: str = None) -> tuple[str, int, int, dict, str]:
+def fetch_html_playwright(url: str, timeout: int = 30, user_agent: str = None, proxy=None) -> tuple[str, int, int, dict, str]:
     """Fetch HTML using Playwright for JavaScript rendering (preferred over Selenium).
 
     Uses a persistent, thread-local browser from the shared BrowserPool instead
     of launching a fresh Chromium per call. A new lightweight context/page is
     created per fetch and always closed. Readiness is detected via
     ``networkidle`` (with a bounded timeout) rather than a fixed 1.5s sleep.
+
+    ``proxy`` (a ProxyEndpoint, or None for direct) is applied to the page's *context*, not the
+    browser: the thread's persistent browser is shared by every project, each fetch's context
+    carries its own project's proxy, so browser reuse/recycling and the concurrency limits are
+    unchanged.
 
     Returns: (html, status_code, response_time_ms, response_headers, final_url)
     """
@@ -495,7 +519,7 @@ def fetch_html_playwright(url: str, timeout: int = 30, user_agent: str = None) -
         timeout_ms = timeout * 1000
         pool = get_browser_pool()
 
-        with pool.page(timeout_ms=timeout_ms, block_resources=True, user_agent=user_agent) as page:
+        with pool.page(timeout_ms=timeout_ms, block_resources=True, user_agent=user_agent, proxy=proxy) as page:
             response = page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
 
             # Intelligent readiness: wait for network to settle, bounded so we
@@ -514,27 +538,84 @@ def fetch_html_playwright(url: str, timeout: int = 30, user_agent: str = None) -
                 final_url = url
 
         response_time_ms = int((time.time() - start_time) * 1000)
+        if proxy is not None and status_code == 407:
+            # Wrong proxy credentials do not raise in Playwright - goto() "succeeds" with the proxy's 407 page.
+            err = RuntimeError("Playwright error: proxy rejected the credentials (407)")
+            err.fetch_reason = "proxy_auth_failed"
+            raise err
         return html, status_code, response_time_ms, {}, final_url
 
     except Exception as e:
+        if getattr(e, "fetch_reason", None):
+            raise
         raise RuntimeError(f"Playwright error: {str(e)}")
     finally:
         if PLAYWRIGHT_SEMAPHORE:
             PLAYWRIGHT_SEMAPHORE.release()
 
 
-def fetch_html_selenium(url: str, timeout: int = 30) -> tuple[str, int, int, dict, str]:
-    """Fetch HTML using Selenium for JavaScript rendering (fallback if Playwright unavailable).
+def _relay_fault(proxy) -> None:
+    """The Selenium relay saw the proxy itself fail (unreachable / 407)."""
+    from .proxy import Outcome
+    try:
+        get_proxy_manager().report_failure(proxy, Outcome.PROXY_FAULT)
+    except Exception:
+        pass
+
+
+def _quit_selenium_driver(driver) -> None:
+    """Best-effort teardown that never raises and never leaves chromedriver/Chrome behind."""
+    try:
+        driver.quit()
+        return
+    except Exception:
+        pass
+    # quit() failed (dead session, hung driver): stop the driver service
+    # process directly so the chromedriver/Chrome tree is not leaked.
+    try:
+        driver.service.stop()
+    except Exception:
+        pass
+
+
+def _chrome_error_page_code(driver) -> "str | None":
+    """If Chrome rendered one of its own error pages (connection refused, unsafe port, ...)
+    instead of the site, return the net error code. ``driver.get()`` does NOT raise for these,
+    so without this check the error page's HTML would be returned as if it were the site."""
+    try:
+        is_error_page = driver.execute_script(
+            "return !!(document.getElementById('main-frame-error') || "
+            "(document.body && document.body.classList.contains('neterror')))"
+        )
+        if is_error_page is not True:
+            return None
+        text = driver.execute_script("return document.body ? document.body.innerText : ''") or ""
+    except Exception:
+        return None
+    match = re.search(r"ERR_[A-Z0-9_]+", str(text))
+    return match.group(0) if match else "UNKNOWN"
+
+
+def fetch_html_selenium(url: str, timeout: int = 30, acquire_timeout: "float | None" = None,
+                        proxy=None) -> tuple[str, int, int, dict, str]:
+    """Fetch HTML using Selenium for JavaScript rendering (3rd layer of the fetch chain).
+
+    ``acquire_timeout`` bounds how long to wait for one of the (max 2)
+    concurrent Selenium slots; None waits indefinitely (legacy behavior).
+    The slot is always released and the driver always quit, whatever happens.
 
     Returns: (html, status_code, response_time_ms, response_headers, final_url)
+    Selenium exposes neither HTTP status nor headers, so those are 200 / {}.
     """
     if not SELENIUM_AVAILABLE:
         raise RuntimeError("Selenium not installed")
 
     # Enforce max 2 concurrent Selenium sessions
-    if SELENIUM_SEMAPHORE:
-        SELENIUM_SEMAPHORE.acquire()
-    
+    if SELENIUM_SEMAPHORE and not SELENIUM_SEMAPHORE.acquire(timeout=acquire_timeout):
+        err = RuntimeError("Selenium busy: no free session slot within the time budget")
+        err.fetch_reason = "engine_busy"
+        raise err
+
     driver = None
     try:
         start_time = time.time()
@@ -543,17 +624,28 @@ def fetch_html_selenium(url: str, timeout: int = 30) -> tuple[str, int, int, dic
         options.add_argument("--no-sandbox")
         options.add_argument("--disable-dev-shm-usage")
         options.add_argument(f"user-agent={random.choice(USER_AGENTS)}")
+        if proxy is not None:
+            # Chrome cannot authenticate to a proxy itself, so it is pointed at a local relay that
+            # holds the credentials (see proxy/relay.py). Faults the relay observes are reported by it.
+            from .proxy.relay import get_relay_url
+            options.add_argument(f"--proxy-server={get_relay_url(proxy, on_fault=lambda: _relay_fault(proxy))}")
 
         driver = webdriver.Chrome(options=options)
         driver.set_page_load_timeout(timeout)
         driver.get(url)
 
         try:
-            WebDriverWait(driver, timeout).until(
+            # Keep the whole call within ~timeout: the page load already used part of it.
+            ready_wait = max(1, timeout - (time.time() - start_time))
+            WebDriverWait(driver, ready_wait).until(
                 lambda d: d.execute_script("return document.readyState") == "complete"
             )
         except TimeoutException:
             pass
+
+        error_code = _chrome_error_page_code(driver)
+        if error_code:
+            raise RuntimeError(f"unknown error: net::{error_code} (Chrome error page)")
 
         try:
             final_url = driver.current_url or url
@@ -563,29 +655,47 @@ def fetch_html_selenium(url: str, timeout: int = 30) -> tuple[str, int, int, dic
         return driver.page_source, 200, response_time_ms, {}, final_url
 
     except WebDriverException as e:
-        raise RuntimeError(str(e))
+        raise RuntimeError(str(e)) from e
 
     finally:
         if driver:
-            try:
-                driver.quit()
-            except Exception:
-                pass  # Ignore cleanup errors
+            _quit_selenium_driver(driver)
         # Release semaphore for next Selenium session
         if SELENIUM_SEMAPHORE:
             SELENIUM_SEMAPHORE.release()
 
 
-def _download_html_streaming(url: str, headers: dict, timeout: int, max_bytes: int):
+def _detect_encoding(raw: bytes) -> "str | None":
+    """Best-effort charset detection on already-downloaded bytes (never raises)."""
+    if not raw:
+        return None
+    try:
+        from charset_normalizer import from_bytes  # installed with requests
+        best = from_bytes(raw[:65536]).best()
+        return best.encoding if best else None
+    except Exception:
+        return None
+
+
+def _download_html_streaming(url: str, headers: dict, timeout: int, max_bytes: int, proxy=None):
     """GET a URL with a streaming, size-capped read (no separate HEAD probe).
 
     Aborts the download as soon as the body exceeds ``max_bytes`` instead of
     paying for a HEAD round-trip up front. Returns the requests.Response (with
     body already consumed) and the decoded HTML string.
     """
-    res = _session.get(url, headers=headers, timeout=timeout, allow_redirects=True, stream=True)
+    res = _session.get(url, headers=headers, timeout=timeout, allow_redirects=True, stream=True,
+                       proxies=proxy.requests_proxies() if proxy is not None else None)
     try:
-        res.raise_for_status()
+        if proxy is not None and res.status_code == 407:
+            # The PROXY rejected our credentials; this is not an answer from the target site, so it must
+            # neither be returned as the page's 4xx nor escalate as if the site had refused us.
+            raise requests.exceptions.ProxyError("proxy rejected the credentials (407)")
+        # Only statuses that mean "the fetch failed" raise (5xx, 408). A 404/403/401/410...
+        # is a legitimate answer from the site: it is returned to the caller as-is
+        # instead of being escalated through every fallback engine.
+        if status_requires_fallback(res.status_code):
+            res.raise_for_status()
         total = 0
         chunks = []
         for chunk in res.iter_content(chunk_size=16384):
@@ -599,7 +709,10 @@ def _download_html_streaming(url: str, headers: dict, timeout: int, max_bytes: i
     finally:
         res.close()
 
-    encoding = res.encoding or res.apparent_encoding or "utf-8"
+    # NOTE: res.apparent_encoding re-reads .content, which raises once the body was consumed by
+    # iter_content() above (hit by any response without a Content-Type, e.g. bare 404 pages).
+    # Detect from the bytes we already hold instead.
+    encoding = res.encoding or _detect_encoding(raw) or "utf-8"
     try:
         html = raw.decode(encoding, errors="replace")
     except (LookupError, TypeError):
@@ -607,21 +720,193 @@ def _download_html_streaming(url: str, headers: dict, timeout: int, max_bytes: i
     return res, html
 
 
-def fetch_html(url: str, timeout: int = 8, prefer_static_for_links: bool = False) -> tuple[str, int, int, dict, str]:
-    """Primary HTML fetching with JS detection and Playwright/Selenium fallback.
+# ---------------------------------------------------------------------------
+# Fallback chain:  Requests -> Playwright -> Selenium -> Scrapy -> failure
+# ---------------------------------------------------------------------------
+# Requests errors that describe a malformed *input*, not a failed fetch: no
+# other engine can fix them, so they are raised immediately instead of being
+# escalated.
+_NON_FALLBACK_REQUEST_ERRORS = (
+    requests.exceptions.InvalidURL,
+    requests.exceptions.MissingSchema,
+    requests.exceptions.InvalidSchema,
+)
 
-    Hybrid approach:
-    1. Try HTTP first (fast, lightweight)
-    2. If JS detected or HTTP fails, fallback to Playwright (stable)
-    3. If Playwright unavailable, fallback to Selenium (legacy)
 
-    When ``prefer_static_for_links`` is True (used by link discovery), the
-    expensive browser render is only triggered if the static HTML yields too
-    few anchors to be useful — anchors and sitemap URLs are almost always
-    present in server-rendered HTML, so this avoids most browser launches.
+def _browser_html_usable(html: str) -> bool:
+    """Is HTML from a fallback engine real, decoded HTML (not empty / corrupted)?"""
+    return validate_html_integrity(html)[0]
 
-    Returns: (html, status_code, response_time_ms, response_headers, final_url)
-             final_url is the post-redirect URL (falls back to the input url).
+
+class _FetchRun:
+    """Book-keeping for ONE fetch_html_ex() call: attempts, stats, budget, logging.
+
+    Each engine is attempted at most once per call, with its own try/except,
+    so a failure in one layer can never mask or abort the next.
+    """
+
+    def __init__(self, url: str, timeout: int, project_id: "str | None" = None):
+        self.url = url
+        self.timeout = timeout
+        # Which project's identity this fetch uses. The chain never picks a proxy itself - it asks the
+        # ProxyManager, which answers the same for every engine until health forces a move.
+        self.project_id = str(project_id) if project_id else current_project_id()
+        self.deadline = Deadline(FETCH_CHAIN_BUDGET_SECONDS)
+        self.attempts: list = []
+        self.primary_error: "BaseException | None" = None
+        self.fallbacks = 0
+
+    # -- helpers -----------------------------------------------------------
+    def tried(self, method: str) -> bool:
+        return any(a.method == method and not a.skipped for a in self.attempts)
+
+    def _skip_reason(self, method: str) -> "str | None":
+        if method == METHOD_PLAYWRIGHT:
+            reason = None if PLAYWRIGHT_AVAILABLE else "engine_unavailable"
+        elif method == METHOD_SELENIUM:
+            if not SELENIUM_AVAILABLE:
+                reason = "engine_unavailable"
+            elif not SELENIUM_FALLBACK_ENABLED:
+                reason = "disabled"
+            else:
+                reason = None
+        elif method == METHOD_SCRAPY:
+            if not SCRAPY_AVAILABLE:
+                reason = "engine_unavailable"
+            elif not SCRAPY_FALLBACK_ENABLED:
+                reason = "disabled"
+            else:
+                reason = None
+        else:
+            reason = "unknown_engine"
+        if reason is None and self.deadline.remaining() < MIN_STAGE_SECONDS:
+            reason = "budget_exhausted"
+        return reason
+
+    def record_requests(self, ok: bool, reason: "str | None" = None, exc: "BaseException | None" = None,
+                        elapsed_ms: int = 0) -> None:
+        self.attempts.append(FetchAttempt(
+            METHOD_REQUESTS, ok, reason, (scrub_text(exc) if exc is not None else None), elapsed_ms))
+        _fetch_stats.record_attempt(METHOD_REQUESTS, ok)
+
+    def requests_result(self, html, status, rt, headers, final_url) -> FetchResult:
+        self.record_requests(True, elapsed_ms=rt)
+        return FetchResult(html, status, rt, headers, final_url, METHOD_REQUESTS)
+
+    def finish(self, result: FetchResult) -> FetchResult:
+        result.attempts = list(self.attempts)
+        log_fetch_event("FETCH_SUCCESS", self.url, method=result.method,
+                        status=result.status_code, ms=result.response_time_ms, fallbacks=self.fallbacks)
+        return result
+
+    def fail(self) -> FetchFailedError:
+        """Record + log the final failure and build the aggregated exception."""
+        _fetch_stats.incr("final_failures")
+        ran = [a.method for a in self.attempts if not a.skipped]
+        skipped = [f"{a.method}:{a.reason}" for a in self.attempts if a.skipped]
+        log_fetch_event("FETCH_FAILED", self.url, attempts=",".join(ran) or "none",
+                        skipped=",".join(skipped) or None)
+        return FetchFailedError(self.url, self.attempts, self.primary_error)
+
+    # -- proxy -------------------------------------------------------------
+    def proxy(self):
+        """This project's proxy (None = direct). Asked again before every engine attempt, so a proxy
+        that health tracking has just quarantined is replaced - but otherwise every engine of one
+        fetch (and every fetch of the project) gets the same one."""
+        return get_proxy_manager().get_proxy(self.project_id)
+
+    # -- engines -----------------------------------------------------------
+    def _call_engine(self, method: str, remaining: float, proxy=None):
+        # Names are resolved at call time (module globals) so each engine
+        # stays individually replaceable/patchable.
+        if method == METHOD_PLAYWRIGHT:
+            return fetch_html_playwright(self.url, int(min(self.timeout * 3, remaining)),
+                                         user_agent=_get_request_ua(), proxy=proxy)
+        if method == METHOD_SELENIUM:
+            return fetch_html_selenium(self.url, int(min(self.timeout * 3, remaining)),
+                                       acquire_timeout=remaining, proxy=proxy)
+        return fetch_html_scrapy(self.url, int(min(self.timeout * 2, remaining)),
+                                 user_agent=_get_request_ua(), acquire_timeout=remaining, proxy=proxy)
+
+    def _run_engine(self, method: str, accept) -> "FetchResult | None":
+        remaining = self.deadline.remaining()
+        proxy = self.proxy()
+        log_fetch_event("FETCH_ATTEMPT", self.url, method=method, proxy=proxy.id if proxy else None)
+        started = time.time()
+        try:
+            html, status, rt, hdrs, final_url = self._call_engine(method, remaining, proxy)
+        except Exception as exc:  # each engine fails independently
+            # (Selenium's local relay reports proxy faults itself; don't count Chrome's echo of them too)
+            record_exception(proxy, exc, self.url, self.project_id,
+                             proxy_faults_reported_elsewhere=(method == METHOD_SELENIUM))
+            self._engine_failed(method, classify_failure_reason(exc), exc, started)
+            return None
+        record_response(proxy, status, html, self.url, self.project_id)
+        if not html:
+            self._engine_failed(method, "empty_html", None, started)
+            return None
+        if accept is not None and not accept(html):
+            self._engine_failed(method, "unusable_html", None, started)
+            return None
+        self.attempts.append(FetchAttempt(method, True, elapsed_ms=int((time.time() - started) * 1000)))
+        _fetch_stats.record_attempt(method, True)
+        return FetchResult(html, status, rt, hdrs or {}, final_url or self.url, method)
+
+    def _engine_failed(self, method: str, reason: str, exc: "BaseException | None", started: float) -> None:
+        self.attempts.append(FetchAttempt(
+            method, False, reason, (scrub_text(exc) if exc is not None else None),
+            int((time.time() - started) * 1000)))
+        _fetch_stats.record_attempt(method, False)
+        if exc is not None and self.primary_error is None:
+            self.primary_error = exc
+        log_fetch_event("FETCH_ENGINE_FAILED", self.url, method=method, reason=reason)
+
+    def run_chain(self, methods, accept, from_method: "str | None", from_reason: "str | None") -> "FetchResult | None":
+        """Try ``methods`` in order until one yields usable HTML.
+
+        Engines already attempted in this call, unavailable/disabled engines and
+        engines the remaining time budget cannot accommodate are skipped.
+        """
+        prev, prev_reason = from_method, from_reason
+        for method in methods:
+            if self.tried(method):
+                continue
+            skip = self._skip_reason(method)
+            if skip:
+                self.attempts.append(FetchAttempt(method, False, skip, skipped=True))
+                continue
+            if prev:
+                self.fallbacks += 1
+                _fetch_stats.incr("total_fallbacks")
+                log_fetch_event("FETCH_FALLBACK", self.url, **{"from": prev, "to": method, "reason": prev_reason})
+            result = self._run_engine(method, accept)
+            if result is not None:
+                return result
+            prev, prev_reason = method, self.attempts[-1].reason
+        return None
+
+
+def fetch_html_ex(url: str, timeout: int = 8, prefer_static_for_links: bool = False,
+                  project_id: "str | None" = None) -> FetchResult:
+    """Fetch a page through the fallback chain and return a normalized ``FetchResult``.
+
+        1. Requests    - static fetch (pooled session, size cap, integrity check, 2 tries)
+        2. Playwright  - when the page needs JS rendering, or Requests failed / returned corrupt HTML
+        3. Selenium    - when Playwright fails
+        4. Scrapy      - last resort, only when the *fetch itself* failed (never for "needs JS":
+                         Scrapy does not execute JS, so on a page Requests already fetched it
+                         could only return the same static HTML)
+        5. FetchFailedError (or InvalidHtmlContentError if a body arrived but no engine could
+           produce valid HTML from it)
+
+    A legitimate HTTP answer (404, 403, 401, 410, other 4xx) is returned as-is by layer 1 -
+    it is NOT a reason to start another engine. 5xx / 408 / transport errors are.
+
+    When ``prefer_static_for_links`` is True (link discovery), the expensive browser render
+    is only triggered if the static HTML yields too few anchors to be useful.
+
+    ``project_id`` (default: the ambient ``project_scope``) selects the project's stable proxy; every
+    engine in the chain uses that same proxy. No project / proxies disabled = direct connection.
     """
 
     # Track the final (post-redirect) URL; defaults to the input until a fetch resolves it
@@ -630,11 +915,11 @@ def fetch_html(url: str, timeout: int = 8, prefer_static_for_links: bool = False
     # === PHASE 1 SAFETY ADDITION ===
     # Large HTML protection
     MAX_HTML_SIZE = MAX_HTML_SIZE_MB * 1024 * 1024  # Convert MB to bytes
-    
+
     # Validate URL format
     if not url or not isinstance(url, str):
         raise ValueError(f"Invalid URL: {url}")
-    
+
     # Safe URL normalization - don't modify original
     try:
         from urllib.parse import urlparse
@@ -644,44 +929,37 @@ def fetch_html(url: str, timeout: int = 8, prefer_static_for_links: bool = False
     except Exception as e:
         raise ValueError(f"URL parsing failed: {url} - {e}")
 
+    run = _FetchRun(url, timeout, project_id)
+
     # Step 1: Check if this is a Shopify site or cached for JS rendering
     # For Shopify sites, use Playwright directly (more reliable than HTTP)
     domain = get_domain(url)
     is_shopify = False
-    
+
     # Check if URL indicates Shopify
     if domain and ('shopify' in domain.lower() or 'myshopify.com' in url.lower()):
         is_shopify = True
-        print(f"[FETCH] Shopify site detected, using Playwright directly: {url}")
-    
+        print(f"[FETCH] Shopify site detected, using Playwright directly: {safe_url(url)}")
+
     # Static-first mode (link discovery) skips the eager browser path; it will
     # escalate to a render later only if the static HTML has too few anchors.
     # _is_js_cached(url) is a per-URL decision (see cache docstring above) --
     # only THIS exact URL's own prior outcome can shortcut straight to a
     # browser render here, never another page's.
     if (is_shopify or _is_js_cached(url) is True) and not prefer_static_for_links:
-        if PLAYWRIGHT_AVAILABLE:
-            try:
-                html, status, rt, _, final_url = fetch_html_playwright(url, timeout * 3, user_agent=_get_request_ua())
-                if html and len(html) > 1000:
-                    _cache_js_domain(url)
-                    return html, status, rt, {}, final_url
-                else:
-                    print(f"[FETCH] Playwright returned minimal content, falling back to HTTP")
-            except Exception as e:
-                print(f"[FETCH] Playwright failed: {str(e)[:100]}, falling back to HTTP")
-        elif SELENIUM_AVAILABLE:
-            try:
-                html, status, rt, _, final_url = fetch_html_selenium(url, timeout * 3)
-                if html and len(html) > 1000:
-                    _cache_js_domain(url)
-                    return html, status, rt, {}, final_url
-                else:
-                    print(f"[FETCH] Selenium returned minimal content, falling back to HTTP")
-            except Exception as e:
-                print(f"[FETCH] Selenium failed: {str(e)[:100]}, falling back to HTTP")
+        # Known-JS URL: skip the doomed static attempt and render first. Playwright is the
+        # preferred renderer; Selenium only stands in when Playwright is not installed. If the
+        # render fails we fall through to Requests (layer 1) and the chain continues from there.
+        eager = METHOD_PLAYWRIGHT if PLAYWRIGHT_AVAILABLE else METHOD_SELENIUM
+        rendered = run.run_chain([eager], _browser_html_usable, None, None)
+        if rendered is not None and len(rendered.html) > 1000:
+            _cache_js_domain(url)
+            rendered.headers = {}
+            return run.finish(rendered)
+        if rendered is not None:
+            print(f"[FETCH] {eager.capitalize()} returned minimal content, falling back to HTTP")
         else:
-            print(f"[FETCH] No browser available, using HTTP")
+            print(f"[FETCH] {eager.capitalize()} unavailable or failed, falling back to HTTP")
 
     headers = {
         "User-Agent": _get_request_ua(),
@@ -696,147 +974,147 @@ def fetch_html(url: str, timeout: int = 8, prefer_static_for_links: bool = False
     # NOTE: the previous HEAD-before-GET probe was removed. We now stream the GET
     # and abort mid-download if it exceeds MAX_HTML_SIZE, saving one full
     # round-trip (and TLS handshake) per page.
+    http_error = None
     for attempt in range(2):  # Reduced from 3 to 2 — early detection catches JS sites faster
+        proxy = run.proxy()
+        log_fetch_event("FETCH_ATTEMPT", url, method=METHOD_REQUESTS, attempt=attempt + 1,
+                        proxy=proxy.id if proxy else None)
+        start_time = time.time()
         try:
-            start_time = time.time()
-            res, html = _download_html_streaming(url, headers, timeout, MAX_HTML_SIZE)
-            final_url = res.url or url  # post-redirect URL from the HTTP response
-            resp_headers = dict(res.headers)
-            response_time_ms = int((time.time() - start_time) * 1000)
-
-            # Single-pass parse: parse the HTML once and reuse the soup for both
-            # JS detection and (in static-first mode) anchor counting.
-            soup = BeautifulSoup(html, "lxml")
-
-            # === Response integrity validation ===
-            # Must run before the static-first short-circuit below — a
-            # corrupted/still-compressed body could coincidentally contain
-            # enough '<a' -like byte noise to pass the anchor-count check,
-            # so integrity is checked first, unconditionally, for every
-            # caller (PAGE_SCRAPING and LINK_DISCOVERY's prefer_static_for_links
-            # mode alike). On failure, escalate to a real browser exactly
-            # like the JS-rendering-needed path below — a browser's own
-            # network stack decompresses every Content-Encoding correctly
-            # regardless of what's importable in this Python process, so
-            # this self-heals without any manual decompression code (no
-            # double-decompression risk: no decompression code was added at
-            # all, this only adds validation + reuses the existing browser
-            # fallback).
-            is_valid, integrity_diagnostics = validate_html_integrity(html)
-            if not is_valid:
-                print(f"[FETCH] Response failed integrity validation for {url} | reason={integrity_diagnostics['reason']} | replacement_ratio={integrity_diagnostics['replacement_char_ratio']}")
-                content_encoding = resp_headers.get('Content-Encoding') or resp_headers.get('content-encoding')
-
-                browser_html = None
-                if PLAYWRIGHT_AVAILABLE:
-                    try:
-                        browser_html, b_status, b_rt, _, b_final_url = fetch_html_playwright(url, timeout * 3, user_agent=_get_request_ua())
-                    except Exception as e:
-                        print(f"[FETCH] Playwright fallback failed after integrity check for {url}: {str(e)[:100]}")
-                elif SELENIUM_AVAILABLE:
-                    try:
-                        browser_html, b_status, b_rt, _, b_final_url = fetch_html_selenium(url, timeout * 3)
-                    except Exception as e:
-                        print(f"[FETCH] Selenium fallback failed after integrity check for {url}: {str(e)[:100]}")
-
-                if browser_html:
-                    browser_valid, browser_diagnostics = validate_html_integrity(browser_html)
-                    if browser_valid:
-                        return browser_html, b_status, b_rt, {}, b_final_url
-                    print(f"[FETCH] Browser fallback also failed integrity validation for {url} | reason={browser_diagnostics['reason']}")
-
-                raise InvalidHtmlContentError(
-                    f"Response body failed HTML integrity validation for {url}",
-                    diagnostics={
-                        **integrity_diagnostics,
-                        "content_encoding": content_encoding,
-                        "content_type": resp_headers.get('Content-Type') or resp_headers.get('content-type'),
-                        "http_status": res.status_code,
-                    }
-                )
-
-            # === Static-first short-circuit (link discovery) ===
-            # If the server-rendered HTML already contains enough anchors, trust
-            # it and skip the browser entirely — even for SPA/Shopify markers.
-            if prefer_static_for_links:
-                anchor_count = len(soup.find_all("a", href=True))
-                if anchor_count >= MIN_STATIC_ANCHORS:
-                    return html, res.status_code, response_time_ms, resp_headers, final_url
-                print(f"[FETCH] Static HTML had only {anchor_count} anchors for {url}, considering render")
-
-            # === Early framework detection — skip to browser immediately ===
-            framework = detect_js_framework_early(html, resp_headers)
-            if framework:
-                print(f"[FETCH] Framework detected: {framework} for {url}, skipping to browser")
-                _cache_js_domain(url)
-                if PLAYWRIGHT_AVAILABLE:
-                    try:
-                        html, status, rt, _, final_url = fetch_html_playwright(url, timeout * 3, user_agent=_get_request_ua())
-                        if html and len(html) > 1000:
-                            return html, status, rt, resp_headers, final_url
-                    except Exception as pw_err:
-                        print(f"[FETCH] Playwright failed for {framework} site: {str(pw_err)[:100]}")
-                # Fall through to needs_js_rendering check
-
-            # === PHASE 3: JS detection and browser fallback ===
-            if needs_js_rendering(html, soup=soup):
-                print(f"[FETCH] JS rendering detected for {url}, switching to browser")
-                _cache_js_domain(url)
-                
-                if PLAYWRIGHT_AVAILABLE:
-                    try:
-                        html, status, rt, _, final_url = fetch_html_playwright(url, timeout * 3, user_agent=_get_request_ua())
-                        # If browser returns valid HTML, use it
-                        if html and len(html) > 1000:
-                            return html, status, rt, resp_headers, final_url
-                        else:
-                            # Browser returned minimal content, fall back to HTTP
-                            print(f"[FETCH] Browser returned minimal content ({len(html)} chars), using HTTP HTML")
-                            return html, res.status_code, response_time_ms, resp_headers, final_url
-                    except Exception as playwright_err:
-                        print(f"[FETCH] Playwright failed: {str(playwright_err)[:100]}, using HTTP HTML")
-                        return html, res.status_code, response_time_ms, resp_headers, final_url
-                elif SELENIUM_AVAILABLE:
-                    try:
-                        html, status, rt, _, final_url = fetch_html_selenium(url, timeout * 3)
-                        if html and len(html) > 1000:
-                            return html, status, rt, resp_headers, final_url
-                        else:
-                            print(f"[FETCH] Selenium returned minimal content, using HTTP HTML")
-                            return html, res.status_code, response_time_ms, resp_headers, final_url
-                    except Exception as selenium_err:
-                        print(f"[FETCH] Selenium failed: {str(selenium_err)[:100]}, using HTTP HTML")
-                        return html, res.status_code, response_time_ms, resp_headers, final_url
-                else:
-                    print(f"[FETCH] No browser available, using HTTP-only HTML")
-
-            return html, res.status_code, response_time_ms, resp_headers, final_url
-
+            res, html = _download_html_streaming(url, headers, timeout, MAX_HTML_SIZE, proxy=proxy)
+        except _NON_FALLBACK_REQUEST_ERRORS:
+            raise  # malformed URL: no engine can fix it
         except requests.RequestException as e:
-            print(f"[FETCH] HTTP attempt {attempt + 1} failed for {url}: {str(e)[:100]}")
-            
-            if attempt == 1:  # Final attempt (2 total) - use browser fallback
-                print(f"[FETCH] All HTTP attempts failed, using browser fallback for {url}")
-                _cache_js_domain(url)
-                
-                if PLAYWRIGHT_AVAILABLE:
-                    try:
-                        html, status, response_time_ms, _, final_url = fetch_html_playwright(url, timeout * 3, user_agent=_get_request_ua())
-                        return html, status, response_time_ms, {}, final_url
-                    except Exception as playwright_err:
-                        print(f"[FETCH] Playwright fallback failed: {str(playwright_err)[:100]}")
-                        if SELENIUM_AVAILABLE:
-                            html, status, response_time_ms, _, final_url = fetch_html_selenium(url, timeout * 3)
-                            return html, status, response_time_ms, {}, final_url
-                        raise
-                elif SELENIUM_AVAILABLE:
-                    html, status, response_time_ms, _, final_url = fetch_html_selenium(url, timeout * 3)
-                    return html, status, response_time_ms, {}, final_url
-                else:
-                    raise RuntimeError(f"All fetch methods failed for {url}: {str(e)}")
-            else:
+            http_error = e
+            record_exception(proxy, e, url, run.project_id)
+            print(f"[FETCH] HTTP attempt {attempt + 1} failed for {safe_url(url)}: {scrub_text(e, 100)}")
+            if attempt == 0:
                 # Single backoff: 0.5s
                 backoff_time = 0.5
                 print(f"[FETCH] Retrying in {backoff_time}s after attempt {attempt + 1} failure")
                 time.sleep(backoff_time)
-                continue
+            continue
+
+        final_url = res.url or url  # post-redirect URL from the HTTP response
+        resp_headers = dict(res.headers)
+        response_time_ms = int((time.time() - start_time) * 1000)
+        record_response(proxy, res.status_code, html, url, run.project_id)
+
+        # === Legitimate error answer (404/403/401/410/other 4xx) ===
+        # The site answered; another engine would get the same answer. Return it
+        # untouched - the caller's existing non-200 handling classifies it.
+        if res.status_code >= 400 and not status_requires_fallback(res.status_code):
+            return run.finish(run.requests_result(html, res.status_code, response_time_ms, resp_headers, final_url))
+
+        # Single-pass parse: parse the HTML once and reuse the soup for both
+        # JS detection and (in static-first mode) anchor counting.
+        soup = BeautifulSoup(html, "lxml")
+
+        # === Response integrity validation ===
+        # Must run before the static-first short-circuit below — a
+        # corrupted/still-compressed body could coincidentally contain
+        # enough '<a' -like byte noise to pass the anchor-count check,
+        # so integrity is checked first, unconditionally, for every
+        # caller (PAGE_SCRAPING and LINK_DISCOVERY's prefer_static_for_links
+        # mode alike). On failure, escalate through the engines exactly
+        # like the JS-rendering-needed path below — a browser's own
+        # network stack decompresses every Content-Encoding correctly
+        # regardless of what's importable in this Python process, so
+        # this self-heals without any manual decompression code (no
+        # double-decompression risk: no decompression code was added at
+        # all, this only adds validation + reuses the existing fallback
+        # chain). Scrapy is included: its own stack is another independent
+        # decoder.
+        is_valid, integrity_diagnostics = validate_html_integrity(html)
+        if not is_valid:
+            print(f"[FETCH] Response failed integrity validation for {safe_url(url)} | reason={integrity_diagnostics['reason']} | replacement_ratio={integrity_diagnostics['replacement_char_ratio']}")
+            content_encoding = resp_headers.get('Content-Encoding') or resp_headers.get('content-encoding')
+
+            run.record_requests(False, "invalid_html", elapsed_ms=response_time_ms)
+            recovered = run.run_chain(
+                [METHOD_PLAYWRIGHT, METHOD_SELENIUM, METHOD_SCRAPY], _browser_html_usable,
+                METHOD_REQUESTS, "invalid_html")
+            if recovered is not None:
+                return run.finish(recovered)
+
+            _fetch_stats.incr("final_failures")
+            log_fetch_event("FETCH_FAILED", url,
+                            attempts=",".join(a.method for a in run.attempts if not a.skipped),
+                            reason="invalid_html")
+            raise InvalidHtmlContentError(
+                f"Response body failed HTML integrity validation for {url}",
+                diagnostics={
+                    **integrity_diagnostics,
+                    "content_encoding": content_encoding,
+                    "content_type": resp_headers.get('Content-Type') or resp_headers.get('content-type'),
+                    "http_status": res.status_code,
+                }
+            )
+
+        # === Static-first short-circuit (link discovery) ===
+        # If the server-rendered HTML already contains enough anchors, trust
+        # it and skip the browser entirely — even for SPA/Shopify markers.
+        if prefer_static_for_links:
+            anchor_count = len(soup.find_all("a", href=True))
+            if anchor_count >= MIN_STATIC_ANCHORS:
+                return run.finish(run.requests_result(html, res.status_code, response_time_ms, resp_headers, final_url))
+            print(f"[FETCH] Static HTML had only {anchor_count} anchors for {safe_url(url)}, considering render")
+
+        # === Early framework detection / JS detection — escalate to a rendered DOM ===
+        framework = detect_js_framework_early(html, resp_headers)
+        needs_js = False
+        if framework:
+            print(f"[FETCH] Framework detected: {framework} for {safe_url(url)}, skipping to browser")
+            needs_js = True
+        elif needs_js_rendering(html, soup=soup):
+            print(f"[FETCH] JS rendering detected for {safe_url(url)}, switching to browser")
+            needs_js = True
+
+        if needs_js:
+            _cache_js_domain(url)
+            _fetch_stats.incr("requests_js_escalations")
+            # Requests succeeded, so Scrapy is not offered here: it cannot execute JS and would
+            # only re-fetch the same static HTML. Playwright, then Selenium; if neither can
+            # render, the static HTML below is still returned (unchanged legacy degradation).
+            rendered = run.run_chain([METHOD_PLAYWRIGHT, METHOD_SELENIUM], _browser_html_usable,
+                                     METHOD_REQUESTS, "js_rendering_required")
+            if rendered is not None and len(rendered.html) > 1000:
+                if not rendered.headers:
+                    rendered.headers = resp_headers  # engines expose no headers; keep the HTTP ones
+                return run.finish(rendered)
+            if rendered is not None:
+                print(f"[FETCH] Browser returned minimal content ({len(rendered.html)} chars), using HTTP HTML")
+            elif not (PLAYWRIGHT_AVAILABLE or SELENIUM_AVAILABLE):
+                print(f"[FETCH] No browser available, using HTTP-only HTML")
+            else:
+                print(f"[FETCH] Browser rendering failed, using HTTP HTML")
+
+        return run.finish(run.requests_result(html, res.status_code, response_time_ms, resp_headers, final_url))
+
+    # === Requests failed on both tries: Playwright -> Selenium -> Scrapy ===
+    http_reason = classify_failure_reason(http_error)
+    run.record_requests(False, http_reason, http_error)
+    run.primary_error = http_error
+    print(f"[FETCH] All HTTP attempts failed, using browser fallback for {safe_url(url)}")
+    if classify_exception(http_error) is not Outcome.PROXY_FAULT:
+        # Remember "this URL needs a browser" - but not when the proxy was at fault: that says nothing
+        # about the page, and would send the URL to Playwright first even after the proxy is replaced.
+        _cache_js_domain(url)
+
+    recovered = run.run_chain([METHOD_PLAYWRIGHT, METHOD_SELENIUM, METHOD_SCRAPY], _browser_html_usable,
+                              METHOD_REQUESTS, http_reason)
+    if recovered is not None:
+        return run.finish(recovered)
+    raise run.fail()
+
+
+def fetch_html(url: str, timeout: int = 8, prefer_static_for_links: bool = False,
+               project_id: "str | None" = None) -> tuple[str, int, int, dict, str]:
+    """Primary HTML fetching: Requests -> Playwright -> Selenium -> Scrapy (see ``fetch_html_ex``).
+
+    Returns: (html, status_code, response_time_ms, response_headers, final_url)
+             final_url is the post-redirect URL (falls back to the input url).
+    Raises FetchFailedError (every engine failed), InvalidHtmlContentError (a body arrived
+    but no engine produced valid HTML) or ValueError (bad URL / oversized body).
+    """
+    return fetch_html_ex(url, timeout, prefer_static_for_links, project_id).as_tuple()

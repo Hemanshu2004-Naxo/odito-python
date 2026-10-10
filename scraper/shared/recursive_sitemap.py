@@ -15,6 +15,8 @@ import logging
 # otherwise url_metadata keys won't match lookups (RC-6).
 from .utils import normalize_url as shared_normalize_url
 from .url_filters import should_skip_seo_url
+from .proxy import map_in_scope, submit_in_scope
+from .proxy import requests_support as proxy_http
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -83,6 +85,10 @@ class RecursiveSitemapDiscovery:
         # processed_sitemaps, sitemap_count, depth_map) during parallel traversal.
         self._lock = threading.Lock()
         self.session = requests.Session()
+        # Every target request goes through the project's proxy (project_scope is carried into the
+        # worker threads below via map_in_scope / submit_in_scope).
+        self.http_get = lambda url, **kw: proxy_http.get(url, session=self.session, **kw)
+        self.http_head = lambda url, **kw: proxy_http.head(url, session=self.session, **kw)
         # Use a realistic browser User-Agent. Many CDNs/WAFs (Cloudflare, Akamai,
         # Shopify bot rules) return 403/empty for non-browser UAs, which previously
         # caused total discovery failure on protected sites.
@@ -196,7 +202,7 @@ class RecursiveSitemapDiscovery:
         try:
             logger.info(f"[DISCOVERY] Fetching sitemap: {sitemap_url}")
             
-            response = self.session.get(
+            response = self.http_get(
                 sitemap_url, 
                 timeout=self.timeout,
                 allow_redirects=True,
@@ -394,7 +400,7 @@ class RecursiveSitemapDiscovery:
         
         try:
             logger.info(f"[DISCOVERY] Checking robots.txt: {robots_url}")
-            response = self.session.get(robots_url, timeout=self.timeout)
+            response = self.http_get(robots_url, timeout=self.timeout)
             
             if response.status_code == 200:
                 for line in response.text.splitlines():
@@ -420,12 +426,12 @@ class RecursiveSitemapDiscovery:
         support HEAD (405/501) or returns an ambiguous status.
         """
         try:
-            resp = self.session.head(sitemap_url, timeout=5, allow_redirects=True)
+            resp = self.http_head(sitemap_url, timeout=5, allow_redirects=True)
             if resp.status_code == 200:
                 return True
             # Some servers don't implement HEAD or block it — verify with a light GET
             if resp.status_code in (403, 405, 501) or resp.status_code >= 400:
-                get_resp = self.session.get(
+                get_resp = self.http_get(
                     sitemap_url, timeout=self.timeout, allow_redirects=True,
                     headers={'Range': 'bytes=0-2047'}
                 )
@@ -434,7 +440,7 @@ class RecursiveSitemapDiscovery:
         except requests.RequestException as e:
             # Last resort: try a GET in case HEAD specifically is blocked
             try:
-                get_resp = self.session.get(sitemap_url, timeout=self.timeout, allow_redirects=True)
+                get_resp = self.http_get(sitemap_url, timeout=self.timeout, allow_redirects=True)
                 return get_resp.status_code == 200
             except requests.RequestException:
                 logger.warning(f"[DISCOVERY] Sitemap probe failed for {sitemap_url}: {e}")
@@ -472,7 +478,8 @@ class RecursiveSitemapDiscovery:
 
         if candidates:
             with ThreadPoolExecutor(max_workers=min(self.max_concurrency, len(candidates))) as ex:
-                results = list(ex.map(
+                results = list(map_in_scope(
+                    ex,
                     lambda u: (u, self.sitemap_exists(u)),
                     candidates,
                 ))
@@ -531,7 +538,7 @@ class RecursiveSitemapDiscovery:
             next_frontier = []
             with ThreadPoolExecutor(max_workers=min(self.max_concurrency, len(batch))) as ex:
                 future_map = {
-                    ex.submit(self._process_one, sitemap_url, depth): (sitemap_url, depth)
+                    submit_in_scope(ex, self._process_one, sitemap_url, depth): (sitemap_url, depth)
                     for (sitemap_url, depth) in batch
                 }
                 for fut in as_completed(future_map):

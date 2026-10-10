@@ -198,6 +198,7 @@ class FetchHtmlIntegrationTests(unittest.TestCase):
         with mock.patch.object(fetcher, "_download_html_streaming", return_value=(fake_res, corrupted_html)), \
              mock.patch.object(fetcher, "PLAYWRIGHT_AVAILABLE", False), \
              mock.patch.object(fetcher, "SELENIUM_AVAILABLE", False), \
+             mock.patch.object(fetcher, "SCRAPY_AVAILABLE", False), \
              mock.patch.object(fetcher, "_is_js_cached", return_value=None):
             with self.assertRaises(fetcher.InvalidHtmlContentError) as ctx:
                 fetcher.fetch_html("https://example.test/page", timeout=5)

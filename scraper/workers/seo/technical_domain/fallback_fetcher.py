@@ -1,6 +1,7 @@
 """Fallback strategies for robots.txt and sitemap.xml when direct access is blocked."""
 
 import requests
+from scraper.shared.proxy import requests_support as proxy_http
 import re
 from urllib.parse import urlparse, urljoin
 from config.config import USER_AGENTS
@@ -45,7 +46,7 @@ def fetch_homepage_for_sitemap_hints(domain: str) -> dict:
             "Cache-Control": "max-age=0"
         }
         
-        response = requests.get(homepage_url, headers=headers, timeout=10, allow_redirects=True)
+        response = proxy_http.get(homepage_url, headers=headers, timeout=10, allow_redirects=True)
         
         if response.status_code == 200:
             html_content = response.text
@@ -156,7 +157,7 @@ def try_common_sitemap_urls(domain: str) -> list:
         for pattern in common_patterns:
             try:
                 test_url = f"{base_url}{pattern}"
-                response = requests.get(test_url, headers=headers, timeout=5, allow_redirects=True)
+                response = proxy_http.get(test_url, headers=headers, timeout=5, allow_redirects=True)
                 
                 if response.status_code == 200:
                     # Quick validation that it's actually XML or robots.txt content

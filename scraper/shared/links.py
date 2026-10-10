@@ -9,6 +9,7 @@ from bs4 import BeautifulSoup
 
 # Local imports
 from .utils import normalize_url, classify_link
+from .proxy import requests_support as proxy_http
 
 
 def extract_sitemaps_from_robots(base_url: str) -> list[str]:
@@ -17,7 +18,7 @@ def extract_sitemaps_from_robots(base_url: str) -> list[str]:
     sitemaps = []
 
     try:
-        res = requests.get(robots_url, timeout=10)
+        res = proxy_http.get(robots_url, timeout=10)
         if res.status_code != 200:
             return []
 
@@ -45,7 +46,7 @@ def extract_links_from_sitemap(base_url: str) -> list[str]:
 
     for sitemap_url in sitemap_urls:
         try:
-            res = requests.get(sitemap_url, timeout=10)
+            res = proxy_http.get(sitemap_url, timeout=10)
             if res.status_code != 200:
                 continue
 

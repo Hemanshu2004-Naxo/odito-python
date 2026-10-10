@@ -1,6 +1,7 @@
 """Enhanced HTTPS redirect checker for comprehensive domain-level technical data collection."""
 
 import requests
+from scraper.shared.proxy import requests_support as proxy_http
 import random
 from urllib.parse import urlparse
 from config.config import USER_AGENTS
@@ -52,7 +53,7 @@ def check_https_redirect_comprehensive(hostname: str) -> dict:
                 "Accept": "text/html, */*"
             }
             
-            response = requests.get(variant, headers=headers, timeout=10, allow_redirects=False)
+            response = proxy_http.get(variant, headers=headers, timeout=10, allow_redirects=False)
             
             variant_result = {
                 "status_code": response.status_code,
@@ -98,7 +99,7 @@ def check_https_redirect_comprehensive(hostname: str) -> dict:
                         "Accept": "text/html, */*"
                     }
                     
-                    response = requests.get(current_url, headers=headers, timeout=10, allow_redirects=False)
+                    response = proxy_http.get(current_url, headers=headers, timeout=10, allow_redirects=False)
                     redirect_chain.append(current_url)
                     
                     if response.status_code not in [301, 302, 303, 307, 308]:

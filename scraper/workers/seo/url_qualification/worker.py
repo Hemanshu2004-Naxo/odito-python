@@ -53,6 +53,7 @@ import os
 import time
 import asyncio
 import httpx
+from scraper.shared.proxy.httpx_support import httpx_client_kwargs
 import requests
 from datetime import datetime, timezone
 from typing import List, Optional
@@ -391,9 +392,11 @@ async def _run_probes(
         async with sem:
             return await _probe_url(url, client, timeout_s)
 
+    # Probes go out through the project's proxy (same IP as the rest of its audit); {} = direct.
     async with httpx.AsyncClient(
         headers={"User-Agent": "Mozilla/5.0 (compatible; OditoQualifier/1.0)"},
         timeout=httpx.Timeout(timeout_s + 2.0),
+        **httpx_client_kwargs(project_id),
     ) as client:
         results = await asyncio.gather(
             *[bounded(u, client) for u in urls]

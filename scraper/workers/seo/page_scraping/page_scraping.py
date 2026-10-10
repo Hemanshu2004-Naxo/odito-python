@@ -42,6 +42,8 @@ from scraper.shared.fetcher import (
     is_js_rendering_domain, get_request_user_agent, get_pooled_session,
 )
 # from scraper.shared.screenshots import clear_screenshot_registry, take_page_screenshot  # DISABLED
+from scraper.shared.proxy import submit_in_scope
+from scraper.shared.proxy import requests_support as proxy_http
 
 from scraper.shared.utils import normalize_url, get_registrable_domain
 from shared.context_enrichment import enrich_from_page_data
@@ -253,7 +255,7 @@ def _fetch_raw_html_only(url: str, timeout: int = 8) -> str:
             "User-Agent": get_request_user_agent(),
             "Accept": "text/html"
         }
-        res = get_pooled_session().get(url, headers=headers, timeout=timeout)
+        res = proxy_http.get(url, session=get_pooled_session(), headers=headers, timeout=timeout)
         res.raise_for_status()
         return res.text
     except Exception:
@@ -334,11 +336,14 @@ def check_link_status_batch(links: list, base_url: str, timeout: int = 3, max_li
             if not link_url or not str(link_url).startswith('http'):
                 return None
             try:
-                response = requests.head(
+                # Same project proxy as the rest of the audit. 403/429 from third-party hosts are
+                # routine for bots and say nothing about the proxy, so they are not counted as blocks.
+                response = proxy_http.head(
                     link_url,
                     timeout=(1, timeout),
                     allow_redirects=True,
-                    headers={'User-Agent': random.choice(USER_AGENTS)}
+                    headers={'User-Agent': random.choice(USER_AGENTS)},
+                    report_blocks=False,
                 )
                 return response.status_code
             except Exception:
@@ -346,7 +351,7 @@ def check_link_status_batch(links: list, base_url: str, timeout: int = 3, max_li
 
         limited_links = links[:max_links]
         with ThreadPoolExecutor(max_workers=10) as executor:
-            futures = {executor.submit(check_single_link, _extract_url(link)): link for link in limited_links}
+            futures = {submit_in_scope(executor, check_single_link, _extract_url(link)): link for link in limited_links}
             for future in as_completed(futures):
                 original_link = futures[future]
                 status_code = future.result()
@@ -977,7 +982,7 @@ def execute_page_scraping_logic(job: PageScrapingJob):
                 # the previous abandoned-thread behavior, and consistent with
                 # how already-cancelled futures are handled further below.
                 _failure_info = {}
-                fetch_future = _FETCH_EXECUTOR.submit(scrape_page_data, url, _failure_info)
+                fetch_future = submit_in_scope(_FETCH_EXECUTOR, scrape_page_data, url, _failure_info)
                 try:
                     page_data = fetch_future.result(timeout=120)
                 except concurrent.futures.TimeoutError:
@@ -1383,7 +1388,7 @@ def execute_page_scraping_logic(job: PageScrapingJob):
             # the previous success-count cutoff here is what makes chunk
             # statistics (totalUrls/successful/failed) and the number of
             # documents actually inserted into seo_page_data agree.
-            futures = [executor.submit(scrape_single_url, url) for url in urls_to_scrape]
+            futures = [submit_in_scope(executor, scrape_single_url, url) for url in urls_to_scrape]
 
             # Collect every result as it completes — no early break, no
             # future.cancel(). A partial cancel here previously let already-

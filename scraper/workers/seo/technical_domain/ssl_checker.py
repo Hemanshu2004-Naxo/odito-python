@@ -103,13 +103,33 @@ def _der_to_details(der_cert: bytes, tls_version: str) -> dict:
     }
 
 
+def _connect(hostname: str, port: int, timeout):
+    """TCP connection to the target, made from the audited project's proxy identity when it has one.
+
+    Through a proxy this is a CONNECT tunnel, so the TLS handshake that follows is still end-to-end
+    with the target - the certificate inspected is the target's own, not the proxy's.
+    """
+    from scraper.shared.proxy import get_proxy_manager, record_exception, record_response
+    from scraper.shared.proxy.relay import open_tunnel
+    proxy = get_proxy_manager().get_proxy()  # project from the job's scope; None = direct
+    if proxy is None:
+        return socket.create_connection((hostname, port), timeout=timeout)
+    try:
+        sock = open_tunnel(proxy, hostname, port, timeout)
+    except Exception as exc:
+        record_exception(proxy, exc, f"https://{hostname}")
+        raise
+    record_response(proxy, 200, None, f"https://{hostname}")
+    return sock
+
+
 def _fetch_raw_certificate(hostname: str, port: int, timeout: int):
     """Open a TLS connection WITHOUT verification, purely to retrieve the
     certificate the server actually presented, for diagnostics when the
     verifying handshake fails (e.g. to report *why* -- expired vs hostname
     mismatch vs untrusted issuer -- with real dates/names)."""
     context = ssl._create_unverified_context()
-    with socket.create_connection((hostname, port), timeout=timeout) as sock:
+    with _connect(hostname, port, timeout) as sock:
         with context.wrap_socket(sock, server_hostname=hostname) as ssock:
             der_cert = ssock.getpeercert(binary_form=True)
             tls_version = ssock.version()
@@ -155,7 +175,7 @@ def check_ssl_certificate(hostname: str, port: int = 443) -> dict:
     verified_context = ssl.create_default_context(cafile=certifi.where())
 
     try:
-        with socket.create_connection((hostname, port), timeout=CONNECT_TIMEOUT_SECONDS) as sock:
+        with _connect(hostname, port, CONNECT_TIMEOUT_SECONDS) as sock:
             with verified_context.wrap_socket(sock, server_hostname=hostname) as ssock:
                 der_cert = ssock.getpeercert(binary_form=True)
                 tls_version = ssock.version()

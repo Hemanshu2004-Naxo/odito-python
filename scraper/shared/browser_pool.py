@@ -128,8 +128,13 @@ class BrowserPool:
     # public API
     # ------------------------------------------------------------------ #
     @contextmanager
-    def page(self, timeout_ms: int, block_resources: bool = True, user_agent: str = None):
+    def page(self, timeout_ms: int, block_resources: bool = True, user_agent: str = None, proxy=None):
         """Yield a fresh Page on this thread's persistent browser.
+
+        ``proxy`` (a ProxyEndpoint, or None for direct) is set on the *context*. Chromium supports a
+        different proxy per context on one shared browser (verified on Windows, Playwright 1.62), so
+        projects with different proxies share this thread's browser safely: the pooling, recycling and
+        concurrency limits are unchanged and no proxy-specific browsers are needed.
 
         The context + page are always closed on exit. If the browser crashed
         mid-flight it is retired so the next call relaunches cleanly.
@@ -138,10 +143,14 @@ class BrowserPool:
         context = None
         page = None
         try:
+            context_kwargs = {}
+            if proxy is not None:
+                context_kwargs["proxy"] = proxy.playwright_config()
             context = tb.browser.new_context(
                 user_agent=user_agent if user_agent else random.choice(USER_AGENTS),
                 viewport={"width": 1366, "height": 768},
                 ignore_https_errors=True,
+                **context_kwargs,
             )
             page = context.new_page()
             page.set_default_timeout(timeout_ms)

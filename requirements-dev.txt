@@ -1,0 +1,2 @@
+# test-only dependencies (pip install -r requirements-dev.txt)
+mongomock>=4.1  # in-memory MongoDB for scraper/shared/proxy tests
