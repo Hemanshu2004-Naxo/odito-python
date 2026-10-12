@@ -15,11 +15,15 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, HttpUrl
 from typing import Optional, List, Dict, Any
 import httpx
+import logging
 import re
 import json
 import asyncio
 from urllib.parse import urljoin, urlparse
 
+from api.safe_fetch import FetchError, safe_fetch_html, MAX_HTML_BYTES
+
+logger = logging.getLogger(__name__)
 router = APIRouter()
 
 # ─── Request / Response Models ───────────────────────────────────────────
@@ -41,7 +45,7 @@ class WebsiteExtractionResponse(BaseModel):
 # ─── Configuration ───────────────────────────────────────────────────────
 
 SCRAPE_TIMEOUT = 25  # seconds (lower than Node.js 30s to avoid double timeout)
-MAX_HTML_SIZE = 5 * 1024 * 1024  # 5MB max HTML response
+MAX_HTML_SIZE = MAX_HTML_BYTES  # enforced while streaming, see api/safe_fetch.py
 USER_AGENT = "OditoBot/1.0 (+https://odito.ai/bot)"
 
 # ─── Extraction Endpoint ─────────────────────────────────────────────────
@@ -57,13 +61,11 @@ async def extract_website_data(request: WebsiteExtractionRequest):
     if not url:
         raise HTTPException(status_code=400, detail="URL is required")
 
-    # Validate URL scheme
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https"):
-        raise HTTPException(status_code=400, detail="Only HTTP and HTTPS URLs are allowed")
-
     try:
-        html = await fetch_page(url)
+        # safe_fetch_html validates scheme/host/ports, resolves DNS itself and
+        # requires every address to be public, re-validates every redirect hop,
+        # and caps the bytes read. Nothing here trusts the Node-side check.
+        html = await safe_fetch_html(url, timeout=SCRAPE_TIMEOUT, max_bytes=MAX_HTML_SIZE, user_agent=USER_AGENT)
         if not html:
             return WebsiteExtractionResponse(
                 success=False,
@@ -79,60 +81,29 @@ async def extract_website_data(request: WebsiteExtractionRequest):
             data=data
         )
 
+    except FetchError as e:
+        # Short, user-safe message + stable code. Never the upstream body or a stack.
+        logger.warning("[WEBSITE_EXTRACTION] fetch refused/failed code=%s", e.code)
+        return WebsiteExtractionResponse(success=False, error=e.code, message=e.message)
     except httpx.TimeoutException:
         return WebsiteExtractionResponse(
             success=False,
             error="timeout",
             message="Website took too long to respond"
         )
-    except httpx.ConnectError:
+    except httpx.HTTPError:
         return WebsiteExtractionResponse(
             success=False,
             error="connection_failed",
             message="Could not connect to this website. Please check the URL."
         )
-    except Exception as e:
-        print(f"[WEBSITE_EXTRACTION] Error extracting from {url}: {str(e)}")
+    except Exception:
+        logger.exception("[WEBSITE_EXTRACTION] Unexpected error extracting website data")
         return WebsiteExtractionResponse(
             success=False,
             error="extraction_failed",
-            message=f"Failed to extract data: {str(e)}"
+            message="Failed to extract data from this website."
         )
-
-
-# ═══════════════════════════════════════════════════════════════════════════
-#  Page Fetching
-# ═══════════════════════════════════════════════════════════════════════════
-
-async def fetch_page(url: str) -> Optional[str]:
-    """Fetch page HTML with timeout and size limits."""
-    async with httpx.AsyncClient(
-        timeout=SCRAPE_TIMEOUT,
-        follow_redirects=True,
-        max_redirects=5,
-        verify=False  # Some small business sites have bad SSL
-    ) as client:
-        response = await client.get(
-            url,
-            headers={
-                "User-Agent": USER_AGENT,
-                "Accept": "text/html,application/xhtml+xml",
-                "Accept-Language": "en-US,en;q=0.9"
-            }
-        )
-        response.raise_for_status()
-
-        # Check content type
-        content_type = response.headers.get("content-type", "")
-        if "text/html" not in content_type and "application/xhtml" not in content_type:
-            raise HTTPException(status_code=400, detail="URL does not return HTML content")
-
-        # Enforce size limit
-        content = response.text
-        if len(content) > MAX_HTML_SIZE:
-            content = content[:MAX_HTML_SIZE]
-
-        return content
 
 
 # ═══════════════════════════════════════════════════════════════════════════
