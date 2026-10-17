@@ -57,7 +57,7 @@ EXPECTED_SEO_ENHANCEMENT_RULES = ["anchor_text_optimization", "anchor_text_diver
 # see test_social_rules_removed.py). Every "*_removed.py" test file in this
 # directory that asserts a total rule count must be kept in sync whenever
 # any rule anywhere is added, removed, or (re)disabled.
-EXPECTED_TOTAL_RULES = 64
+EXPECTED_TOTAL_RULES = 65
 
 
 def _build_registry():

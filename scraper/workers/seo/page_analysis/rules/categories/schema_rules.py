@@ -18,6 +18,14 @@ from shared.schema_applicability import (
     UNIVERSAL_SCHEMAS,
 )
 
+# schema.org hierarchy shared with the AI-visibility (V2) rules, so "is this an
+# Organization?" means the same thing everywhere: a Hospital, MedicalClinic or
+# LocalBusiness IS an Organization, and ["Hospital", "Organization"] is one entity.
+try:
+    from scraper.workers.ai_v2.rules.schema_hierarchy import satisfies_type
+except ImportError:  # pragma: no cover - alternate import root
+    from workers.ai_v2.rules.schema_hierarchy import satisfies_type
+
 # Display names for page types (mirrors page_type_detector._DISPLAY_NAMES)
 _PAGE_TYPE_DISPLAY = {
     "homepage": "Homepage", "article": "Article", "service": "Service",
@@ -35,17 +43,23 @@ _PAGE_TYPE_DISPLAY = {
 #   homepage  article  service  product  collection  faq
 #   about     contact  pricing  legal    listing     blog  generic
 
-# Pages that must carry an Organization or LocalBusiness entity schema.
-# All other page types either don't need it or satisfy the requirement by
-# referencing the homepage entity via @id.
-_ORG_APPLICABLE: frozenset[str] = frozenset({
-    "homepage", "about", "contact", "location", "generic",
-})
+# WHERE the business entity is expected.
+#
+# The Organization / LocalBusiness entity describes the business, not each page, so it is assessed where it
+# canonically lives:
+#   homepage                    the site's primary entity (the only page that MUST carry it)
+#   contact, location           a physical business is also described where its address is published
+# Everything else - about, service, appointment, gallery, content, generic pages - REFERENCES the homepage entity
+# (publisher / isPartOf by @id) and does not need a standalone copy. A page type of "generic" (anything the URL/title
+# classifier has no rule for: /gallery, /book-an-appointment, ...) used to be treated as an entity page, which turned
+# one site-level fact into one finding per page.
+_ORG_APPLICABLE: frozenset[str] = frozenset({"homepage"})
+_LOCATION_PAGES: frozenset[str] = frozenset({"contact", "location"})
+# Pages on which an entity that IS present is also checked for completeness (name/url/logo/address).
+_ENTITY_COMPLETENESS_PAGES: frozenset[str] = frozenset({"homepage", "about", "contact", "location"})
 
-# Contact and location pages must specifically have LocalBusiness (not just Organization).
-_LOCALBUSINESS_REQUIRED: frozenset[str] = frozenset({
-    "contact", "location",
-})
+# Retained for backwards compatibility with callers that import it.
+_LOCALBUSINESS_REQUIRED: frozenset[str] = _LOCATION_PAGES
 
 # Pages where Article/BlogPosting absence is an error.
 _ARTICLE_APPLICABLE: frozenset[str] = frozenset({
@@ -131,6 +145,31 @@ def _get_structured_data(normalized: dict) -> list:
     )
 
 
+def _types_of(schema) -> list:
+    """@type as a list of non-empty strings (the value may be a string or an array)."""
+    raw = schema.get("@type") if isinstance(schema, dict) else None
+    items = raw if isinstance(raw, list) else [raw]
+    return [t for t in items if isinstance(t, str) and t.strip()]
+
+
+def _host_of(url) -> str:
+    try:
+        host = urlparse(url).netloc.lower()
+    except (ValueError, AttributeError):
+        return ""
+    return host[4:] if host.startswith("www.") else host
+
+
+def _is_own_entity(schema: dict, page_url: str) -> bool:
+    """False for an entity whose own `url` is on a different site (a reviewed business, a
+    partner, an embedded third-party widget) - it is not THIS site's organization."""
+    node_url = schema.get("url")
+    if not isinstance(node_url, str) or not node_url.startswith("http"):
+        return True
+    node_host, page_host = _host_of(node_url), _host_of(page_url)
+    return not node_host or not page_host or node_host == page_host
+
+
 def _has_entity_reference(structured_data: list) -> bool:
     """
     Return True if any schema on this page references an external Organization
@@ -157,6 +196,16 @@ def _has_entity_reference(structured_data: list) -> bool:
 # ── Rules ─────────────────────────────────────────────────────────────────────
 
 class OrganizationSchemaRule(BaseSEORuleV2):
+    """Is the business entity present where it belongs, and is it the right KIND of entity?
+
+    Scope (see _ORG_APPLICABLE): the homepage must carry the site's Organization/LocalBusiness entity; contact/location
+    pages are additionally checked when the business is physical; every other page is not an entity page. Existing
+    entities in ANY form (string/array @type, @graph, subtypes such as Hospital/MedicalClinic) count, and an
+    entity that lives on another page of the site is a site-level fact, not a defect of this page.
+
+    Each finding carries its schema INTENT in `context.schema_intent` ("organization_schema" or "local_business_schema")
+    so the recommendation engine builds the matching kind of entity instead of guessing from the issue title.
+    """
     rule_id = "organization_schema"
     rule_no = 96
     category = "Schema"
@@ -166,78 +215,45 @@ class OrganizationSchemaRule(BaseSEORuleV2):
     def evaluate(self, normalized, job_id, project_id, url):
         issues = []
 
-        # ── Page-type applicability gate ─────────────────────────────────────
-        # Organization/entity schema is only required on identity pages:
-        #   homepage, about, contact, location, generic.
-        #
-        # Non-entity pages (service, article, blog, faq, product, pricing, legal,
-        # collection, listing) satisfy the entity requirement by referencing the
-        # homepage Organization via @id — they do NOT need a duplicate full schema.
-        #
-        # This mirrors AISO-A1 in ai_v2/rules/page_type_matrix.py which skips the
-        # same rule on service, article, blog, faq, product, pricing, legal,
-        # collection, and listing pages.
         page_type = _get_page_type(normalized)
-        if page_type not in _ORG_APPLICABLE:
-            return issues  # N/A for this page type
-
         structured_data = _get_structured_data(normalized)
+        site = normalized.get("site_entities") or None   # prepared once per job; absent for direct/legacy callers
 
-        # For non-entity pages that somehow reached here as "generic", accept an
-        # @id reference as a valid entity link rather than requiring a full schema.
-        # (This path only fires for genuinely generic pages, not blog/service/etc.)
+        # A page that declares a canonical pointing at ANOTHER page of the site is a duplicate/alias: whatever it
+        # lacks belongs to the page it canonicalizes to.
+        from ...site_entities import canonicalized_elsewhere
+        if canonicalized_elsewhere(url, normalized.get("canonical") or ""):
+            return issues
 
-        # ── Locate entity schema ─────────────────────────────────────────────
-        has_organization = False
-        has_localbusiness = False
+        # ── Locate this page's own entity ────────────────────────────────────
         org_schema = None
-
         for schema in structured_data:
-            schema_type = schema.get("@type")
-            types = schema_type if isinstance(schema_type, list) else [schema_type]
-            if "LocalBusiness" in types:
-                has_localbusiness = True
-                has_organization = True
+            if not isinstance(schema, dict) or not _is_own_entity(schema, url):
+                continue
+            types = _types_of(schema)
+            if satisfies_type(types, "LocalBusiness"):
                 org_schema = schema
                 break
-            if "Organization" in types and not has_organization:
-                has_organization = True
+            if satisfies_type(types, "Organization") and org_schema is None:
                 org_schema = schema
 
-        # ── Report missing schema ────────────────────────────────────────────
-        # A full Organization schema satisfies this check on every applicable
-        # page type, including contact/location. LocalBusiness is a stronger
-        # entity type (it adds address/telephone/geo/openingHours on top of
-        # Organization) and is still the better choice for a business that has
-        # a physical, customer-facing location — but requiring LocalBusiness
-        # specifically, with no Organization-only path, incorrectly forces
-        # physical-location data onto every contact/location page even for
-        # businesses that don't have one (e.g. a SaaS company's /contact page).
-        # `address` is already checked as a "recommended field" below for
-        # whichever entity type is present, so a contact/location page with
-        # Organization but no street address still gets that softer,
-        # lower-priority nudge instead of a hard failure duplicating the same
-        # gap under two different issue messages. That severity split is
-        # enforced explicitly below (severity="high" for real absence and for
-        # missing required fields, severity="low" for the recommended-fields
-        # nudge) rather than relying on the class-level self.severity, since
-        # this rule emits three genuinely different-severity finding types.
-        requires_localbusiness = page_type in _LOCALBUSINESS_REQUIRED
+        norm_url = normalized.get("url", url)
+        is_home = page_type in _ORG_APPLICABLE
+        if site and not site.get("home_url") and site.get("fallback_owner") == norm_url and page_type not in _LOCATION_PAGES:
+            # The crawl has no homepage: the shallowest page stands in for it, but only if NO page has the entity.
+            is_home = not site.get("entity_pages")
+        is_location = page_type in _LOCATION_PAGES
 
-        if not has_organization:
-            if requires_localbusiness:
-                issues.append(self.create_issue(
-                    job_id, project_id, url,
-                    "Missing Organization or LocalBusiness schema",
-                    "No entity schema found",
-                    "Organization or LocalBusiness JSON-LD with name, url, logo, sameAs (address, telephone, geo, openingHours recommended if this is a physical-location business)",
-                    data_key="structured_data",
-                    data_path="structured_data.localbusiness",
-                    impact="Missing entity schema prevents Knowledge Graph and Maps from identifying your brand or physical location.",
-                    recommendation="Add Organization schema (or LocalBusiness with address, telephone, openingHours, and geo coordinates if you have a physical location).",
-                    severity="high",
-                ))
-            else:
+        primary = (site or {}).get("primary")
+        context_base = {
+            "page_type": page_type,
+            "site_entity_page": primary.get("url") if primary else None,
+            "site_entity_types": primary.get("types") if primary else None,
+        }
+
+        # ── Missing entity ───────────────────────────────────────────────────
+        if org_schema is None:
+            if is_home:
                 issues.append(self.create_issue(
                     job_id, project_id, url,
                     "Missing Organization or LocalBusiness schema",
@@ -246,52 +262,96 @@ class OrganizationSchemaRule(BaseSEORuleV2):
                     data_key="structured_data",
                     data_path="structured_data.organization",
                     impact="Missing entity schema prevents AI and Knowledge Graph from properly identifying your brand, limiting entity recognition and authority building.",
-                    recommendation="Add Organization schema with required fields: name, url, logo, sameAs (social profiles), and address for local businesses.",
+                    recommendation="Add the site's primary entity to the homepage: Organization, or a LocalBusiness subtype (Hospital, MedicalClinic, ...) when the business has a physical location. Other pages reference it by @id.",
                     severity="high",
+                    context={**context_base, "schema_intent": "organization_schema", "scope": "site"},
                 ))
+            elif is_location:
+                if site is None:
+                    # Legacy / direct callers without a site registry: the old, page-local behaviour for location pages.
+                    issues.append(self._missing_localbusiness_issue(job_id, project_id, url, {**context_base, "scope": "location_page"}, "high"))
+                elif site.get("entity_pages") and not (primary and primary.get("physical")) and site.get("has_address_evidence"):
+                    # The site HAS an entity, but it is not a physical-location one although the site publishes an
+                    # address: the location page can carry the LocalBusiness entity for that location.
+                    issues.append(self._missing_localbusiness_issue(job_id, project_id, url, {**context_base, "scope": "location_page"}, "medium"))
+                # else: the homepage issue (no entity at all) or the existing physical entity already covers this page
+            return issues
 
-        # ── Validate completeness of existing schema ─────────────────────────
-        if org_schema:
-            required_fields = ["name", "url"]
-            recommended_fields = ["logo", "sameAs", "address"]
-            missing_fields = [f for f in required_fields if not org_schema.get(f)]
-            missing_recommended = [f for f in recommended_fields if not org_schema.get(f)]
+        # ── An entity is present: judge its completeness on entity pages ─────
+        if page_type not in _ENTITY_COMPLETENESS_PAGES:
+            return issues
 
-            if missing_fields:
-                issues.append(self.create_issue(
-                    job_id, project_id, url,
-                    f"Organization schema missing required fields: {', '.join(missing_fields)}",
-                    f"Missing: {missing_fields}",
-                    f"Complete schema with: {', '.join(required_fields)}",
-                    data_key="structured_data",
-                    data_path="structured_data.organization.missing_fields",
-                    impact="Incomplete Organization schema reduces entity recognition and Knowledge Graph building effectiveness.",
-                    recommendation="Add missing required fields to Organization schema for proper entity identification.",
-                    severity="high",
-                ))
+        required_fields = ["name", "url"]
+        recommended_fields = ["logo", "sameAs", "address"]
+        missing_fields = [f for f in required_fields if not org_schema.get(f)]
+        missing_recommended = [f for f in recommended_fields if not org_schema.get(f)]
 
-            # sameAs is intentionally excluded here — SameAsArrayRule owns that check.
-            # Reporting sameAs here as well creates a duplicate issue when it is the
-            # only missing recommended field.
-            non_sameas_missing = [f for f in missing_recommended if f != "sameAs"]
-            if non_sameas_missing:
-                issues.append(self.create_issue(
-                    job_id, project_id, url,
-                    f"Organization schema incomplete - missing recommended fields: {', '.join(non_sameas_missing)}",
-                    f"Missing recommended: {non_sameas_missing}",
-                    f"Enhanced schema with: {', '.join(recommended_fields)}",
-                    data_key="structured_data",
-                    data_path="structured_data.organization.incomplete",
-                    impact="Missing recommended fields weakens AI entity recognition and Knowledge Graph completeness.",
-                    recommendation="Add logo and address information for comprehensive entity representation.",
-                    # Soft/informational — Organization schema itself is valid and
-                    # present; this is a nudge, not a failure. Must NOT inherit the
-                    # rule's class-level severity="high" (that's for real absence /
-                    # missing required fields only).
-                    severity="low",
-                ))
+        if missing_fields:
+            issues.append(self.create_issue(
+                job_id, project_id, url,
+                f"Organization schema missing required fields: {', '.join(missing_fields)}",
+                f"Missing: {missing_fields}",
+                f"Complete schema with: {', '.join(required_fields)}",
+                data_key="structured_data",
+                data_path="structured_data.organization.missing_fields",
+                impact="Incomplete Organization schema reduces entity recognition and Knowledge Graph building effectiveness.",
+                recommendation="Add missing required fields to Organization schema for proper entity identification.",
+                severity="high",
+                context={**context_base, "schema_intent": "schema_already_present", "scope": "site"},
+            ))
+
+        # sameAs is intentionally excluded here — SameAsArrayRule owns that check.
+        non_sameas_missing = [f for f in missing_recommended if f != "sameAs"]
+        if non_sameas_missing:
+            issues.append(self.create_issue(
+                job_id, project_id, url,
+                f"Organization schema incomplete - missing recommended fields: {', '.join(non_sameas_missing)}",
+                f"Missing recommended: {non_sameas_missing}",
+                f"Enhanced schema with: {', '.join(recommended_fields)}",
+                data_key="structured_data",
+                data_path="structured_data.organization.incomplete",
+                impact="Missing recommended fields weakens AI entity recognition and Knowledge Graph completeness.",
+                recommendation="Add logo and address information for comprehensive entity representation.",
+                severity="low",
+                context={**context_base, "schema_intent": "schema_already_present", "scope": "site"},
+            ))
 
         return issues
+
+    def _missing_localbusiness_issue(self, job_id, project_id, url, context, severity):
+        return self.create_issue(
+            job_id, project_id, url,
+            "Missing LocalBusiness schema",
+            "No entity schema found",
+            "LocalBusiness (or a specific subtype such as Hospital / MedicalClinic) JSON-LD with name, url, address, telephone",
+            data_key="structured_data",
+            data_path="structured_data.localbusiness",
+            impact="Without a LocalBusiness entity, search engines and AI systems cannot tie this location's address, phone and hours to your brand.",
+            recommendation="Add a LocalBusiness entity (or the most specific subtype that accurately describes the business) for this location, using its verified address and phone.",
+            severity=severity,
+            context={**context, "schema_intent": "local_business_schema"},
+        )
+
+
+def _is_article_page(normalized: dict, page_type: str, url: str, structured_data: list) -> bool:
+    """True only when the page itself shows it is an article (see ArticleSchemaRule)."""
+    if any(isinstance(s, dict) and satisfies_type(_types_of(s), "Article") for s in structured_data):
+        return True
+    og_type = ((normalized.get("og_tags") or {}).get("type") or "").strip().lower()
+    if og_type == "article":
+        return True
+    meta = normalized.get("meta_tags") or {}
+    if meta.get("article:published_time"):
+        return True
+    if page_type in ("article", "blog"):
+        try:
+            segments = [seg for seg in urlparse(url).path.split("/") if seg]
+        except ValueError:
+            segments = []
+        has_h1 = any(isinstance(h, dict) and h.get("tag") == "h1" and (h.get("text") or "").strip()
+                     for h in (normalized.get("headings") or []))
+        return len(segments) >= 2 and (normalized.get("word_count") or 0) >= 300 and has_h1
+    return False
 
 
 class ArticleSchemaRule(BaseSEORuleV2):
@@ -304,34 +364,25 @@ class ArticleSchemaRule(BaseSEORuleV2):
     def evaluate(self, normalized, job_id, project_id, url):
         issues = []
 
-        # ── Page-type gate: only fire on content pages ────────────────────────
+        # ── Applicability gate: only genuine article content ────────────────────
+        # A page is an article candidate only on evidence about the page itself - existing
+        # Article markup, og:type=article, a declared publication date, or an article/blog
+        # classification that also looks like ONE post (post-style path, real length). The
+        # old fallback treated every "generic" page whose text merely contained a word like
+        # "post" or "guide" (ContextValidator's "general"/"blog") as an article, so contact,
+        # landing and service pages were told to add Article schema. Known non-content types
+        # (service, product, contact, ...) are skipped; if Article schema IS present on those,
+        # InvalidSchemaTypeRule reports it as "Invalid schema for page type".
         stored_pt = _get_page_type(normalized)
-        if stored_pt in ("article", "blog"):
-            is_content_page = True
-        elif stored_pt == "generic":
-            # Fall back to lightweight ContextValidator for truly unknown pages
-            content  = normalized.get("content", "")
-            headings = normalized.get("headings", [])
-            cv_type  = ContextValidator.detect_page_type(url, content, headings)
-            is_content_page = cv_type in ("blog", "general")
-        else:
-            # Known non-content type (service, product, contact, etc.) — skip.
-            # If Article schema IS present on those pages, InvalidSchemaTypeRule
-            # will report it as an "Invalid schema for page type" issue.
-            return issues
-
-        if not is_content_page:
-            return issues
-
         structured_data = _get_structured_data(normalized)
+        if not _is_article_page(normalized, stored_pt, url, structured_data):
+            return issues
 
-        # ── Check Article schema existence ────────────────────────────────────
+        # ── Check Article schema existence (any Article subtype, @type string or array) ──
         has_article_schema = False
         article_schema = None
         for schema in structured_data:
-            schema_type = schema.get("@type")
-            types = schema_type if isinstance(schema_type, list) else [schema_type]
-            if any(t in ["Article", "BlogPosting", "NewsArticle"] for t in types):
+            if isinstance(schema, dict) and satisfies_type(_types_of(schema), "Article"):
                 has_article_schema = True
                 article_schema = schema
                 break
@@ -482,6 +533,59 @@ class BreadcrumbListSchemaRule(BaseSEORuleV2):
                 recommendation="Ensure breadcrumb schema is complete, visible, and semantically correct. Match schema items with visible breadcrumb navigation."
             ))
 
+        return issues
+
+
+class LogoUrlReturns200Rule(BaseSEORuleV2):
+    """Organization `logo` that the site declares must serve an actual image.
+
+    Reads `logo_verification`, prepared once per job by page_analysis/logo_verification.py with
+    the SSRF-safe prober - this rule performs no network I/O itself. Only a CONCLUSIVE result is
+    a finding (404/410, a successful response that is not an image, a tracking-pixel-sized
+    image). A timeout, blocked destination, 401/403/429/5xx or an unavailable verifier says
+    nothing certain about the asset, so it is never reported. Each broken logo is reported once,
+    on its owner page (the homepage when it declares the logo), not once per page.
+    """
+    rule_id = "logo_url_returns_200"
+    rule_no = 119
+    category = "Schema"
+    severity = "medium"
+    description = "A logo URL that 404s or is not an image breaks the Organization entity in Google's Knowledge Graph"
+
+    def evaluate(self, normalized, job_id, project_id, url):
+        verification = normalized.get("logo_verification") or {}
+        probes = verification.get("probes") or {}
+        owners = verification.get("owner") or {}
+        if not probes:
+            return []
+
+        from ...logo_verification import org_logo_urls
+
+        issues = []
+        for logo_url in org_logo_urls(_get_structured_data(normalized), url):
+            probe = probes.get(logo_url)
+            if not probe or probe.get("ok") or not probe.get("conclusive"):
+                continue
+            if owners.get(logo_url) != url:
+                continue
+            reason = probe.get("reason") or probe.get("status") or "unusable"
+            issues.append(self.create_issue(
+                job_id, project_id, url,
+                "Organization logo URL does not return a usable image",
+                logo_url,
+                "Logo URL returns an image file (HTTP 200 with image content)",
+                data_key="structured_data",
+                data_path="structured_data.organization.logo",
+                impact="A broken logo URL in Organization schema is ignored by Google and weakens the brand entity in the Knowledge Graph and in AI answers.",
+                recommendation="Replace the logo URL in your Organization schema (or your SEO plugin's Knowledge Graph / logo setting) with the address of a logo image that loads.",
+                context={
+                    "logo_url": logo_url,
+                    "probe_status": probe.get("status"),
+                    "http_status": probe.get("http_status"),
+                    "content_type": probe.get("content_type"),
+                    "reason": reason,
+                },
+            ))
         return issues
 
 
@@ -933,6 +1037,7 @@ def register_schema_rules(registry):
     registry.register(OrganizationSchemaRule())
     registry.register(ArticleSchemaRule())
     registry.register(BreadcrumbListSchemaRule())
+    registry.register(LogoUrlReturns200Rule())
     registry.register(ProductSchemaRule())
     registry.register(AggregateRatingSchemaRule())
     registry.register(SameAsArrayRule())

@@ -45,6 +45,7 @@ from api.homepage_audit import router as homepage_audit_router
 from api.pagespeed import router as pagespeed_router
 from api.homepage_pagespeed import router as homepage_pagespeed_router
 from api.website_extraction import router as website_extraction_router
+from api.logo_verification import router as logo_verification_router
 from api.ai_visibility import AIVisibilityJob
 
 # Configure logging to suppress third-party noise
@@ -451,6 +452,7 @@ app.include_router(homepage_audit_router, prefix="/api", tags=["homepage_audit"]
 app.include_router(pagespeed_router, prefix="/api", tags=["pagespeed"])
 app.include_router(homepage_pagespeed_router, prefix="/api", tags=["homepage_pagespeed"])
 app.include_router(website_extraction_router, tags=["website_extraction"])
+app.include_router(logo_verification_router, tags=["logo_verification"])
 
 # Global set to track cancelled jobs
 cancelled_jobs = set()

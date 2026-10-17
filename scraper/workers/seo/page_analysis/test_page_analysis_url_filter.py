@@ -204,6 +204,49 @@ class TestFiltering(PageAnalysisTestCase):
         self.assertEqual(self.analyze_calls, ["https://example.com/a", "https://example.com/b"])
 
 
+class TestSiteEntityRegistryScope(PageAnalysisTestCase):
+    """The business entity lives on the homepage; a URL-scoped run must still see it."""
+
+    HOME = "https://example.com/"
+    ENTITY = [{"@type": ["Hospital", "Organization"], "@id": "https://example.com/#organization", "name": "Clinic", "url": "https://example.com/"}]
+
+    def _capture_registry(self):
+        seen = []
+        def spy(page, job_id, project_id, **kwargs):
+            seen.append(kwargs.get("site_entities"))
+            return {"issues": [], "summary": {}}
+        page_analysis.analyze_page_seo = spy
+        return seen
+
+    def test_filtered_run_builds_the_registry_from_the_whole_project_not_only_the_filtered_pages(self):
+        self.seo_page_data._find_result = [_page("https://example.com/gallery")]
+        self.fake_db.seo_page_data = FakeCollection(find_result=[
+            _page(self.HOME, structured_data=self.ENTITY), _page("https://example.com/gallery", structured_data=[]),
+        ])
+        seen = self._capture_registry()
+        page_analysis.execute_page_analysis_logic(self._job(urls=["https://example.com/gallery"]))
+
+        self.assertEqual(len(seen), 1)
+        self.assertIsNotNone(seen[0]["primary"])
+        self.assertEqual(seen[0]["primary"]["id"], "https://example.com/#organization")
+        self.assertEqual(len(self.seo_page_data.find_calls), 1, "the analysed-pages query is unchanged")
+        project_query = self.fake_db.seo_page_data.find_calls[0]
+        self.assertEqual(project_query, {"projectId": ObjectId(PROJECT_ID), "scrape_status": "SUCCESS"})
+
+    def test_a_failing_registry_query_degrades_to_the_filtered_pages(self):
+        self.seo_page_data._find_result = [_page(self.HOME, structured_data=self.ENTITY)]
+        seen = self._capture_registry()   # fake_db has no seo_page_data attribute -> AttributeError is caught
+        page_analysis.execute_page_analysis_logic(self._job(urls=[self.HOME]))
+        self.assertEqual(seen[0]["primary"]["url"], page_analysis.normalize_text(self.HOME))
+
+    def test_a_full_audit_does_not_run_a_second_project_query(self):
+        self.seo_page_data._find_result = [_page(self.HOME, structured_data=self.ENTITY)]
+        self.fake_db.seo_page_data = FakeCollection(find_result=[])
+        self._capture_registry()
+        page_analysis.execute_page_analysis_logic(self._job())
+        self.assertEqual(self.fake_db.seo_page_data.find_calls, [])
+
+
 class TestRegression(PageAnalysisTestCase):
     def test_full_audit_unchanged_no_urls_field_at_all(self):
         self.seo_page_data._find_result = [_page("https://example.com/a"), _page("https://example.com/b")]
@@ -239,7 +282,8 @@ class TestRegression(PageAnalysisTestCase):
         for _, job_id, project_id, kwarg_names in captured:
             self.assertEqual(job_id, JOB_ID)
             self.assertEqual(project_id, PROJECT_ID)
-            self.assertEqual(kwarg_names, ["crawl_graph_lookup", "headless_lookup", "performance_lookup", "technical_report"])
+            # Same shape as Full Audit: the per-page lookups plus the job-level registries (logo verification, site entities).
+            self.assertEqual(kwarg_names, ["crawl_graph_lookup", "headless_lookup", "logo_verification", "performance_lookup", "site_entities", "technical_report"])
 
     def test_batching_unchanged_total_pages_reflects_query_result_size_not_input_url_count(self):
         # "Batching" here = the existing per-page loop/progress-reporting

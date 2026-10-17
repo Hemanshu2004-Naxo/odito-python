@@ -142,7 +142,9 @@ class EnginePipelineUnaffected(unittest.TestCase):
         # test_content_and_enhancement_rules_removed.py and
         # test_social_rules_removed.py. Unrelated to this file's
         # accessibility-rule removal.
-        self.assertEqual(result["summary"]["total_rules"], 64)
+        # 64 -> 65 when logo_url_returns_200 (Schema) became a live rule - see
+        # test_schema_evidence_rules.py. Also unrelated to the accessibility removal.
+        self.assertEqual(result["summary"]["total_rules"], 65)
         all_items = result["issues"] + result["recommendations"]
         rule_ids = {i.get("rule_id") for i in all_items}
         self.assertNotIn("alt_text_accessibility", rule_ids)

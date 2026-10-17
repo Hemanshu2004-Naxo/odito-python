@@ -243,6 +243,37 @@ def execute_page_analysis_logic(job):
         crawl_graph_list = list(db.seo_crawl_graph.find({"projectId": ObjectId(job.projectId)}))
         crawl_graph_lookup = {_normalize_lookup_url(c.get("page_url", "")): c for c in crawl_graph_list}
 
+        # Where the business entity lives across the WHOLE site, computed once per job: the Organization rule needs it to
+        # tell "this page lacks the entity" apart from "the site's entity is on its homepage".
+        try:
+            from scraper.workers.seo.page_analysis.site_entities import prepare_site_entities
+            registry_pages = pages
+            if url_filter:
+                # A URL-scoped run analyses only some pages, but the business entity lives on OTHER pages (the
+                # homepage): the registry must describe the whole site, or the filtered run would report an entity as
+                # missing that the site has. Only url + structured_data are read, scoped to this project.
+                try:
+                    registry_pages = list(db.seo_page_data.find(
+                        {"projectId": ObjectId(job.projectId), "scrape_status": "SUCCESS"},
+                        {"url": 1, "structured_data": 1},
+                    ))
+                except Exception:
+                    registry_pages = pages
+            site_entities = prepare_site_entities(registry_pages, normalize_url=normalize_text)
+        except Exception as site_err:
+            print(f"[SITE_ENTITIES] skipped | jobId={job_id} | {type(site_err).__name__}: {site_err}")
+            site_entities = None
+
+        # Organization logo health: one SSRF-safe verification pass per job (never per page), merged
+        # into each page's rule context like the lookups above. A failure here only means "logos
+        # unverified" - it must not fail the audit, and an unverified logo is never reported.
+        try:
+            from scraper.workers.seo.page_analysis.logo_verification import prepare_logo_verification
+            logo_verification = prepare_logo_verification(pages, normalize_url=normalize_text)
+        except Exception as logo_err:
+            print(f"[LOGO_VERIFICATION] skipped | jobId={job_id} | {type(logo_err).__name__}: {logo_err}")
+            logo_verification = {"probes": {}, "owner": {}}
+
         print(f"[WORKER] PAGE_ANALYSIS started | jobId={job_id} | pagesFound={len(pages)} | performanceRecords={len(performance_data)} | headlessRecords={len(headless_data_list)} | crawlGraphRecords={len(crawl_graph_list)}")
 
         
@@ -316,7 +347,9 @@ def execute_page_analysis_logic(job):
                     performance_lookup=performance_lookup,
                     headless_lookup=headless_lookup,
                     crawl_graph_lookup=crawl_graph_lookup,
-                    technical_report=technical_report
+                    technical_report=technical_report,
+                    logo_verification=logo_verification,
+                    site_entities=site_entities
                 )
 
                 # Extract issues and summary from new engine return format
@@ -444,7 +477,20 @@ def execute_page_analysis_logic(job):
                     dedup_keys_by_page.setdefault(page_url, set()).add(dedup_key)
 
             verified_at = datetime.utcnow()
+            # Images this run's crawl of each page shows as tracking endpoints, so a stale "missing alt" finding for one is
+            # WITHDRAWN (status "excluded", never counted as a fix) before the lifecycle would resolve it as if fixed.
+            images_by_page = {normalize_text(p.get("url")): p.get("images") or [] for p in pages}
             for url in successfully_analyzed_pages:
+                try:
+                    from scraper.workers.seo.page_analysis.rules.issue_reclassification import exclude_reclassified_alt_findings
+                    reclass = exclude_reclassified_alt_findings(
+                        seo_page_issues, job.projectId, url, images_by_page.get(url, []),
+                        dedup_keys_by_page.get(url, set()), verified_at,
+                    )
+                    if reclass["excluded"] or reclass["reinstated"]:
+                        print(f"PAGE_ANALYSIS image reclassification | url={url} | excluded={reclass['excluded']} | reinstated={reclass['reinstated']}")
+                except Exception as reclass_error:
+                    print(f"PAGE_ANALYSIS image reclassification failed (lifecycle continues) | url={url} | error={reclass_error}")
                 try:
                     outcome = reconcile_issue_lifecycle(
                         seo_page_issues, job.projectId, url,
@@ -915,7 +961,8 @@ def issues_to_persist(page_result):
 
 def analyze_page_seo(page, job_id, project_id,
                      performance_lookup=None, headless_lookup=None,
-                     crawl_graph_lookup=None, technical_report=None):
+                     crawl_graph_lookup=None, technical_report=None,
+                     logo_verification=None, site_entities=None):
 
     """Analyze a single page for SEO issues using modular rule engine"""
 
@@ -948,6 +995,9 @@ def analyze_page_seo(page, job_id, project_id,
         "headless": (headless_lookup or {}).get(lookup_url, {}),
         "crawl_graph": (crawl_graph_lookup or {}).get(lookup_url, {}),
         "technical_report": technical_report or {},
+        "logo_verification": logo_verification or {},
+        # None (not {}) when unavailable: the rule then falls back to its page-local behaviour.
+        "site_entities": site_entities,
     }
     
     # Process headless data for accessibility analysis

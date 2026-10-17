@@ -73,6 +73,12 @@ def normalize_url(url: str, canonical_host: str = None) -> str:
     """Normalize URL for consistent processing with HTTPS enforcement and trailing
     slash handling.
 
+    CRAWL IDENTITY ONLY. The result is a de-duplication key: trailing slash removed, path
+    percent-decoded, https forced, query parameters dropped by substring match. It is NOT a URL
+    to publish. Anything written into structured data (BreadcrumbList items, Organization url,
+    Article mainEntityOfPage) must come from the page's canonical tag - see
+    odito_backend/src/modules/schema-evidence/schemaGraph.js pickDisplayUrl().
+
     Args:
         url: URL to normalize.
         canonical_host: optional already-resolved canonical host for the site

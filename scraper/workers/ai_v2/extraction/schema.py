@@ -9,6 +9,8 @@ All output stored under ai_pages["schema"].
 
 from typing import Any
 
+from ..rules.schema_hierarchy import satisfies_type
+
 
 def _find_types(structured_data: list, *types: str) -> list[dict]:
     """Return all schema items whose @type matches any of the requested types (case-insensitive).
@@ -107,6 +109,16 @@ def extract_schema(page_data: dict[str, Any]) -> dict[str, Any]:
 
     # ── Organization ─────────────────────────────────────────────────────────
     org = _first(raw, "Organization", "Corporation", "NGO", "GovernmentOrganization")
+    if org is None:
+        # A site typed only with a specific subtype (["Hospital"], "MedicalClinic", "Optician", ...)
+        # still declares an Organization per the schema.org hierarchy - without this AISO-A1
+        # reported "Organization Schema Missing" for it and a duplicate got recommended.
+        org = next(
+            (i for i in raw if isinstance(i, dict) and satisfies_type(
+                [t for t in (i.get("@type") if isinstance(i.get("@type"), list) else [i.get("@type")]) if isinstance(t, str)],
+                "Organization")),
+            None,
+        )
     organization = None
     if org:
         organization = {

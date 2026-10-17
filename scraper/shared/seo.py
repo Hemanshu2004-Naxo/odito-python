@@ -17,6 +17,7 @@ from config.config import (
     SOCIAL_MEDIA_INDICATORS
 )
 from .utils import clean_text
+from .image_identity import image_identity_hints
 
 
 def extract_page_signals(html: str, soup: BeautifulSoup) -> tuple:
@@ -568,7 +569,10 @@ def extract_image_data(soup: BeautifulSoup, base_url: str, seo_data: dict):
             "decoding": decoding,
             "cls_risk": cls_risk,
             "has_dimensions": has_width and has_height,
-            "is_decorative": alt_text == "" and has_width and has_height
+            "is_decorative": alt_text == "" and has_width and has_height,
+            # Additive identity facts (see image_identity.py): missing-vs-empty alt, the WordPress attachment-id class,
+            # responsive/lazy URLs and the context a person needs. None of the keys above changes.
+            **image_identity_hints(img, base_url),
         })
     
     # Calculate alt text metrics

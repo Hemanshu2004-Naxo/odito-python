@@ -43,7 +43,7 @@ DISABLED_RULE_IDS = ["og_tags_missing", "og_tags_incomplete", "twitter_card_tags
 # Registry-wide total after this disable. See the sibling "*_removed.py"
 # files in this directory for the running history; all of them must be
 # kept in sync whenever any rule anywhere is added, removed, or disabled.
-EXPECTED_TOTAL_RULES = 64
+EXPECTED_TOTAL_RULES = 65
 
 
 def _build_registry():

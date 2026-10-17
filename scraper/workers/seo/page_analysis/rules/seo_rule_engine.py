@@ -42,6 +42,11 @@ def detect_page_type_safely(normalized: dict, url: str) -> str:
         return 'general'  # SAFE FALLBACK
 
 
+# Rules that report one finding per affected target (their message does not name the target). Deliberately an allow-list:
+# widening it changes issue counts for every rule added, so it is done rule by rule.
+PER_TARGET_RULE_IDS = frozenset({"images_missing_alt_text"})
+
+
 class SEORuleEngine:
     """Centralized SEO rule execution engine"""
 
@@ -226,6 +231,12 @@ class SEORuleEngine:
             url = issue.get('page_url', '')
 
             dedupe_key = f"{rule_id}:{message}:{url}"
+            # One finding PER TARGET for rules whose message is the same for every target (alt text names no image in it): without
+            # the target in the key, a page with six unlabelled images kept only the first one — which was often a tracking pixel,
+            # hiding every real image behind it. The target is the issue's own data_path (images.<src>.alt), the same value the
+            # canonical dedup_key is built from.
+            if rule_id in PER_TARGET_RULE_IDS:
+                dedupe_key = f"{dedupe_key}:{issue.get('data_path') or ''}"
             
             if dedupe_key not in seen_keys:
                 seen_keys.add(dedupe_key)

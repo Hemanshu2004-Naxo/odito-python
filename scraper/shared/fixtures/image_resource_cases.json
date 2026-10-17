@@ -1,0 +1,44 @@
+{
+  "_comment": "Shared by the Python classifier (shared/image_classifier.py) and the backend mirror (mediaFix/imageResource.js). A case changes here or in neither: both test suites read this file. `kind` is the expected classification.",
+  "pageUrl": "https://site.example/about-us",
+  "cases": [
+    { "name": "the Facebook Pixel noscript fallback", "src": "https://www.facebook.com/tr?id=1064713942451011&ev=PageView&noscript=1", "kind": "tracking_endpoint" },
+    { "name": "Facebook Pixel with a trailing slash", "src": "https://www.facebook.com/tr/?id=1&ev=PageView", "kind": "tracking_endpoint" },
+    { "name": "protocol-relative Facebook Pixel", "src": "//www.facebook.com/tr?id=1", "kind": "tracking_endpoint" },
+    { "name": "upper-case host", "src": "HTTPS://WWW.FACEBOOK.COM/tr?id=1", "kind": "tracking_endpoint" },
+    { "name": "LinkedIn Insight beacon", "src": "https://px.ads.linkedin.com/collect/?pid=1&fmt=gif", "kind": "tracking_endpoint" },
+    { "name": "Google Ads conversion pixel", "src": "https://googleads.g.doubleclick.net/pagead/viewthroughconversion/123/?guid=ON&script=0", "kind": "tracking_endpoint" },
+    { "name": "Google Analytics collect", "src": "https://www.google-analytics.com/collect?v=1&t=pageview", "kind": "tracking_endpoint" },
+    { "name": "Google Analytics 4 collect", "src": "https://www.google-analytics.com/g/collect?v=2", "kind": "tracking_endpoint" },
+    { "name": "Bing UET", "src": "https://bat.bing.com/action/0?ti=1&Ver=2", "kind": "tracking_endpoint" },
+    { "name": "Twitter/X conversion pixel", "src": "https://t.co/i/adsct?bci=1&txn_id=1", "kind": "tracking_endpoint" },
+    { "name": "Pinterest tag", "src": "https://ct.pinterest.com/v3/?tid=1&noscript=1", "kind": "tracking_endpoint" },
+    { "name": "TikTok pixel", "src": "https://analytics.tiktok.com/api/v2/pixel?sdkid=1", "kind": "tracking_endpoint" },
+
+    { "name": "a declared 1x1 image on the site's own host", "src": "https://site.example/p.gif", "width": "1", "height": "1", "kind": "tracking_endpoint" },
+    { "name": "a declared 1x1 image with px units on another host", "src": "https://stats.example.net/p.gif", "width": "1px", "height": " 1 ", "kind": "tracking_endpoint" },
+    { "name": "a 1px-wide banner is a real image", "src": "https://site.example/wp-content/uploads/2024/10/line.png", "width": "1", "height": "400", "kind": "wp_media" },
+    { "name": "one dimension alone is not a pixel", "src": "https://site.example/images/a.jpg", "width": "1", "kind": "content_image" },
+
+    { "name": "a Facebook page picture is a legitimate external image", "src": "https://www.facebook.com/sapphire/picture?type=large", "kind": "external_image" },
+    { "name": "a Facebook photo is a legitimate external image", "src": "https://www.facebook.com/photo.php?fbid=1", "kind": "external_image" },
+    { "name": "a look-alike host is not Facebook", "src": "https://www.facebook.com.evil.example/tr?id=1", "kind": "external_image" },
+    { "name": "a host that merely ends like Facebook is not Facebook", "src": "https://notfacebook.com/tr?id=1", "kind": "external_image" },
+    { "name": "a Google Analytics host serving an ordinary image", "src": "https://www.google-analytics.com/logo.png", "kind": "external_image" },
+    { "name": "t.co serving something other than the conversion pixel", "src": "https://t.co/abc123", "kind": "external_image" },
+    { "name": "a stock-photo CDN image", "src": "https://cdn.example.com/photos/hero.jpg", "kind": "external_image" },
+    { "name": "a /tr path on the site's own host is its own content", "src": "https://site.example/tr", "kind": "content_image" },
+
+    { "name": "a WordPress upload", "src": "https://site.example/wp-content/uploads/2024/10/dr-rao-768x512.jpg", "kind": "wp_media" },
+    { "name": "a WordPress upload served by a CDN with the same path", "src": "https://cdn.example.com/wp-content/uploads/2024/10/a.jpg", "kind": "wp_media" },
+    { "name": "a multisite upload", "src": "https://site.example/wp-content/uploads/sites/3/2024/10/a.jpg", "kind": "wp_media" },
+    { "name": "a theme file", "src": "https://site.example/wp-content/themes/twentytwenty/assets/logo.png", "kind": "theme_asset" },
+    { "name": "a plugin file", "src": "https://site.example/wp-content/plugins/slider/img/arrow.png", "kind": "plugin_asset" },
+    { "name": "a WordPress core file", "src": "https://site.example/wp-includes/images/smilies/icon_smile.gif", "kind": "core_asset" },
+    { "name": "an ordinary image on the site", "src": "https://site.example/images/team.jpg", "kind": "content_image" },
+
+    { "name": "an inline data URI", "src": "data:image/gif;base64,R0lGODlhAQABAAAAACw=", "kind": "data_url" },
+    { "name": "an inline SVG data URI", "src": "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg'/>", "kind": "data_url" },
+    { "name": "a lazy-load placeholder is judged by the real image behind it", "src": "data:image/gif;base64,R0lGODlhAQABAAAAACw=", "lazy_src": "https://site.example/wp-content/uploads/2024/10/real.jpg", "kind": "wp_media" }
+  ]
+}

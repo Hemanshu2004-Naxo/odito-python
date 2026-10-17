@@ -4,6 +4,7 @@ Rules for image optimization, alt text, and performance.
 """
 
 from ..base_seo_rule import BaseSEORuleV2
+from scraper.shared.image_classifier import classify_image_record, decorative_reason_for_record
 
 
 class BrokenImagesRule(BaseSEORuleV2):
@@ -69,8 +70,28 @@ class ImagesMissingAltTextRule(BaseSEORuleV2):
     def evaluate(self, normalized, job_id, project_id, url):
         issues = []
         images = normalized.get("images", [])
-        
+
+        # The SAME image file can be used more than once on a page (a header logo and a footer logo), each with its own alt. A finding is
+        # per image file, so record how its uses split: "1 of 2 uses has no alt" is a different statement from "the image has no alt".
+        uses = {}
         for image in images:
+            u = uses.setdefault(image.get("src") or "", {"total": 0, "withAlt": 0})
+            u["total"] += 1
+            if (image.get("alt") or "").strip():
+                u["withAlt"] += 1
+
+        for image in images:
+            # A tracking endpoint or declared 1x1 measurement pixel (e.g. the Facebook Pixel <noscript> fallback) is not a content
+            # image: nothing to describe, no media-library file to fix. Classified from the stored record itself, so a crawl
+            # that predates the extraction hints is judged the same way. Every other resource kind is reported as before.
+            resource = classify_image_record(image, page_url=url)
+            if not resource["actionable"]:
+                continue
+            # A decorative image is not a finding: its author removed it from the accessibility tree (role/aria-hidden), or it sits in a
+            # link that already has a name. An empty alt ALONE is not proof (a builder prints alt="" when its field is blank), so those
+            # stay findings and are reviewed. An image that is the only content of an unnamed link is never decorative.
+            if decorative_reason_for_record(image):
+                continue
             alt = image.get("alt")
             if alt is None or alt == "":
                 src = image.get("src") or ""
@@ -81,7 +102,27 @@ class ImagesMissingAltTextRule(BaseSEORuleV2):
                     "Descriptive alt text for all content images",
                     data_key="images",
                     data_path=f"images.{src}.alt",
-                    before_snapshot={"type": "image_alt", "src": src, "imageUrl": src, "alt": None}
+                    # The identity facts a later fix needs (all additive; detection above is unchanged):
+                    # altState tells a MISSING attribute from an intentionally EMPTY alt=""; the rest identify the exact
+                    # image without guessing (see shared/image_identity.py). "unknown" = crawled before these existed.
+                    before_snapshot={
+                        "type": "image_alt", "src": src, "imageUrl": src, "alt": None,
+                        "altState": image.get("alt_state") or "unknown",
+                        "resourceKind": resource["kind"],
+                        "inNoscript": bool(image.get("in_noscript")),
+                        "wpAttachmentId": image.get("wp_attachment_id"),
+                        "srcsetUrls": image.get("srcset_urls") or [],
+                        "lazySrc": image.get("lazy_src"),
+                        "role": image.get("role"),
+                        "ariaHidden": bool(image.get("aria_hidden")),
+                        "inLink": bool(image.get("in_link")),
+                        "figcaption": image.get("figcaption"),
+                        "linkText": image.get("link_text"),
+                        "linkTitle": image.get("link_title"),
+                        "linkLabel": image.get("link_label"),
+                        # How this image file's uses on the page split: the finding is about the uses WITHOUT alt text.
+                        "occurrences": {"total": uses[src]["total"], "withAlt": uses[src]["withAlt"], "withoutAlt": uses[src]["total"] - uses[src]["withAlt"]},
+                    }
                 ))
 
         return issues

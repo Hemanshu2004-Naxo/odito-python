@@ -36,7 +36,7 @@ URL = "https://example.com/blog/post"
 # test_social_rules_removed.py).
 # Kept explicit so an accidental re-registration (or an unrelated rule being
 # dropped) trips this test.
-EXPECTED_TOTAL_RULES = 64
+EXPECTED_TOTAL_RULES = 65
 EXPECTED_EEAT_RULES = ["author_name_bio", "author_photo", "person_schema_linked", "privacy_terms_pages"]
 
 

@@ -74,6 +74,20 @@ _PARENT: dict[str, str | None] = {
     "DryCleaningOrLaundry":         "LocalBusiness",
     "EmergencyService":             "LocalBusiness",
     "EmploymentAgency":             "LocalBusiness",
+    # Medical + professional-service types commonly emitted by SEO plugins
+    # (a hospital page is typed ["Hospital","Organization"], a clinic "Optician", etc.)
+    # schema.org: Hospital is a CivicStructure, an EmergencyService (-> LocalBusiness) and a MedicalOrganization, so a
+    # Hospital IS a physical-location (LocalBusiness) entity as well as an Organization.
+    "Hospital":             "EmergencyService",
+    "Pharmacy":             "MedicalBusiness",
+    "Physician":            "MedicalBusiness",
+    "MedicalBusiness":      "LocalBusiness",
+    "Optician":             "MedicalBusiness",
+    "ProfessionalService":  "LocalBusiness",
+    "RealEstateAgent":      "LocalBusiness",
+    "TravelAgency":         "LocalBusiness",
+    "School":               "EducationalOrganization",
+    "CollegeOrUniversity":  "EducationalOrganization",
 
     # HealthAndBeautyBusiness subtypes
     "HairSalon":   "HealthAndBeautyBusiness",
@@ -109,6 +123,8 @@ _PARENT: dict[str, str | None] = {
     "BlogPosting":  "Article",
     "NewsArticle":  "Article",
     "TechArticle":  "Article",
+    "ScholarlyArticle": "Article",
+    "Report":       "Article",
     "HowTo":        "CreativeWork",
 
     # ── WebPage branch ────────────────────────────────────────────────────────
