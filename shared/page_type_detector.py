@@ -170,10 +170,15 @@ _URL_RULES: List[tuple] = [
 # Short-circuits when URL gives no signal.
 _TITLE_RULES: List[tuple] = [
     (r"\bcontact\s+us\b",           "contact",    72),
-    (r"\bcontact\b",                "contact",    60),
+    # Bare "contact" / "about" only when the title or H1 STARTS with the word
+    # ("About Krishna Eye Centre", "Contact"). Anywhere else they are ordinary
+    # prose: "Everything you need to know about glaucoma" is an article, and
+    # "contact lenses" is not a contact page. Texts are matched per line
+    # (title and H1 are joined with newlines in detect_structured).
+    (r"(?m)^\s*contact\b(?!\s+lens)", "contact",  60),
     (r"\bget\s+in\s+touch\b",       "contact",    70),
     (r"\babout\s+us\b",             "about",      72),
-    (r"\babout\b",                  "about",      58),
+    (r"(?m)^\s*about\b",            "about",      58),
     (r"\bour\s+story\b",            "about",      68),
     (r"\bpricing\b",                "pricing",    72),
     (r"\bplans?\s+(&|and)\s+pricing", "pricing",  78),
@@ -291,7 +296,7 @@ class PageTypeDetector:
                 signal_log["template"] = None
 
         # ── 4. Content intent / Title + H1 (weight: 15) ──────────────────────
-        text_signals = " ".join(filter(None, [title, h1]))
+        text_signals = "\n".join(filter(None, [title, h1]))
         if text_signals:
             result = self._from_text(text_signals)
             if result:
@@ -404,9 +409,11 @@ class PageTypeDetector:
             return None
         path = parsed.path.lower().rstrip("/") or "/"
 
-        # Exact homepage check
+        # Exact homepage check. The site root WITH a query string is not the
+        # homepage: WordPress serves posts, archives and custom post types
+        # there ("/?p=123", "/?post_type=events", "/?s=term").
         if path in ("", "/", "/index.html", "/index.htm", "/index.php"):
-            return ("homepage", 90)
+            return None if parsed.query else ("homepage", 90)
 
         for pattern, ptype, confidence in _URL_RULES:
             if re.search(pattern, path):
@@ -423,7 +430,7 @@ class PageTypeDetector:
     def _from_breadcrumbs(self, breadcrumbs: List[str]) -> Optional[tuple]:
         if not breadcrumbs:
             return None
-        combined = " ".join(b.lower() for b in breadcrumbs)
+        combined = "\n".join(b.lower() for b in breadcrumbs)
         return self._from_text(combined)
 
     def _from_html(self, html: str) -> Optional[tuple]:

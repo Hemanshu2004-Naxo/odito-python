@@ -69,10 +69,9 @@ SKIP_MATRIX: dict[str, frozenset[str]] = {
     "GEO-063": _GEO_LB_SKIP,
 
     # ── GEO: Brand Corroboration ──────────────────────────────────────────────
-    # NAP consistency, SameAs links, AggregateRating: tied to LocalBusiness
+    # NAP consistency, SameAs links: tied to LocalBusiness (GEO-G3 retired, rules/retired.py)
     "GEO-G1": _GEO_LB_SKIP,
     "GEO-G2": _GEO_LB_SKIP,
-    "GEO-G3": _GEO_LB_SKIP,
     # GEO-065 (hreflang): multilingual signal — evaluates on all page types
 
     # ── AEO: FAQ Coverage ─────────────────────────────────────────────────────
@@ -91,8 +90,6 @@ SKIP_MATRIX: dict[str, frozenset[str]] = {
 
     # ── AEO: Answer Readiness ─────────────────────────────────────────────────
     # Direct answer / intro depth / filler only meaningful on content pages
-    "AEO-046": frozenset({"contact", "pricing", "legal", "collection", "listing"}),
-    "AEO-050": frozenset({"contact", "pricing", "legal", "collection", "listing"}),
     "AEO-053": frozenset({"contact", "pricing", "legal", "collection", "listing"}),
 
     # ── AEO: Question Coverage ────────────────────────────────────────────────
@@ -104,17 +101,12 @@ SKIP_MATRIX: dict[str, frozenset[str]] = {
     # List formatting and authority links only meaningful on content pages
     "AEO-051": frozenset({"contact", "pricing", "legal", "collection", "listing"}),
     # AEO-052 (comparison tables): uses internal has_comparison_intent — no entry
-    "AEO-054": frozenset({"contact", "pricing", "legal", "collection", "listing"}),
 
     # ── AEO: Voice Search ─────────────────────────────────────────────────────
     # Speakable schema not meaningful on purely transactional / legal pages
     "AEO-055": frozenset({"contact", "pricing", "legal", "collection", "listing"}),
 
     # ── AISO: Authority ───────────────────────────────────────────────────────
-    # Author schema only expected on content pages
-    "AISO-A2": frozenset({
-        "contact", "pricing", "legal", "collection", "listing", "product",
-    }),
     # Organization schema expected on: homepage, contact, about, generic
     # (LocalBusiness is an Organization subtype — local pages satisfy this rule)
     "AISO-A1": frozenset({
@@ -160,7 +152,7 @@ SKIP_MATRIX: dict[str, frozenset[str]] = {
 GEO_LOCALBUSINESS_RULES: frozenset[str] = frozenset({
     "GEO-059", "GEO-060", "GEO-061",
     "GEO-062", "GEO-063",
-    "GEO-G1",  "GEO-G2",  "GEO-G3",
+    "GEO-G1",  "GEO-G2",
 })
 
 # ── EXPECTED_SCHEMAS (documentation / future frontend use) ───────────────────
@@ -262,6 +254,33 @@ def should_skip(
     # Domain-scope rules are never page-type gated.
     if scope == "domain":
         return False, ""
+
+    # ── Evidence-based eligibility for GEO page rules (ai_pages["eligibility"]) ──
+    # Present on ai_pages docs built since phase 2B; older docs fall through to
+    # the page-type matrix below unchanged.
+    #   1. An error page / stale copy of a URL that now fails carries no findings.
+    #   2. A redirecting or canonical-duplicate URL's findings belong to its target.
+    #   3. Local LocalBusiness rules run on business-location pages only
+    #      (homepage / contact / location / about by URL or page-level schema),
+    #      replacing the page_type gate: page_type comes from title wording
+    #      ("…know about glaucoma" -> About) and a site-wide clinic entity in
+    #      the global JSON-LD made every "generic" article eligible.
+    elig = page.get("eligibility") if isinstance(page, dict) else None
+    if elig and rule_id.startswith("GEO-"):
+        if elig.get("is_error_page"):
+            return True, f"Page is not a live page ({elig.get('error_reason')}) — no content findings"
+        if elig.get("is_redirect"):
+            return True, f"URL redirects to {elig.get('final_url')} — findings are reported on the target"
+        if elig.get("is_canonical_duplicate"):
+            return True, f"Canonical URL is {elig.get('canonical_url')} — findings are reported on the canonical page"
+        if rule_id in GEO_LOCALBUSINESS_RULES:
+            role = elig.get("local_role")
+            if not role:
+                return True, (
+                    f"Rule {rule_id} applies to business-location pages (homepage, contact, location, about); "
+                    f"this page is not one ({', '.join(elig.get('local_role_signals') or [])})"
+                )
+            return False, ""
 
     pt = (page_type or "generic").strip().lower()
 

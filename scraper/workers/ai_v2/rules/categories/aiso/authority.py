@@ -2,7 +2,6 @@
 AISO — Authority card rules (3 rules).
 
 AISO-A1  Organization Schema Present
-AISO-A2  Author / Publisher Identified
 AISO-A3  About / Company Information Present
 """
 
@@ -26,22 +25,6 @@ class RuleAISOA1OrganizationSchema(BaseRule):
         return self._fail({"organization_present": False})
 
 
-class RuleAISOA2AuthorPublisher(BaseRule):
-    RULE_ID  = "AISO-A2"
-    HUB, CARD, SEVERITY = "aiso", "authority", "medium"
-    ISSUE_TITLE       = "Author or Publisher Not Identified"
-    ISSUE_DESCRIPTION = "No author or publisher schema detected on this page. AI systems weigh identified authorship as an E-E-A-T expertise signal."
-    RECOMMENDATION    = "Add Person schema for the author, or an 'author' property within Article/BlogPosting schema on content pages."
-    EXPECTED_IMPACT   = "medium"
-
-    def evaluate(self, page: dict[str, Any]) -> RuleResult:
-        entities = page.get("entities", {})
-        present  = bool(entities.get("author_present", False))
-        if present:
-            return self._pass({"author_present": True, "name": entities.get("author_name")})
-        return self._fail({"author_present": False})
-
-
 class RuleAISOA3AboutCompany(BaseRule):
     RULE_ID  = "AISO-A3"
     HUB, CARD, SEVERITY = "aiso", "authority", "medium"
@@ -59,6 +42,5 @@ class RuleAISOA3AboutCompany(BaseRule):
 
 RULES = [
     RuleAISOA1OrganizationSchema(),
-    RuleAISOA2AuthorPublisher(),
     RuleAISOA3AboutCompany(),
 ]

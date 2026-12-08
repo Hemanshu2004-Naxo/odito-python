@@ -226,6 +226,9 @@ def scrape_page_data(url: str, failure_info: Optional[dict] = None) -> dict:
         seo_data = extract_comprehensive_seo_data(html, url, response_headers)
         seo_data["http_status_code"] = status_code
         seo_data["response_time_ms"] = response_time
+        # Post-redirect URL (fetch_html follows redirects). Additive: lets the
+        # AI pipeline tell a redirecting URL from the page it lands on.
+        seo_data["final_url"] = _final_url or url
 
         # Store raw HTML if size is acceptable
         if html and len(html.encode("utf-8")) < 15 * 1024 * 1024:

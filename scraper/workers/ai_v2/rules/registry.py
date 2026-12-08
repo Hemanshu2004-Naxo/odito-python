@@ -12,15 +12,15 @@ Hub / card taxonomy:
         authority      AISO-A1  … AISO-A3
         coverage       AISO-CV1 … AISO-CV3
     aeo
-        answer_readiness   AEO-046, AEO-050, AEO-053
+        answer_readiness   AEO-053
         question_coverage  AEO-047, AEO-049
         faq_coverage       AEO-048
-        snippet_score      AEO-051, AEO-052, AEO-054
+        snippet_score      AEO-051, AEO-052
         voice_search       AEO-055
     geo
         entity_authority       GEO-059, GEO-060, GEO-061
         knowledge_graph_score  GEO-062, GEO-063
-        brand_corroboration    GEO-065, GEO-G1, GEO-G2, GEO-G3
+        brand_corroboration    GEO-065, GEO-G1, GEO-G2
 """
 
 from typing import Any

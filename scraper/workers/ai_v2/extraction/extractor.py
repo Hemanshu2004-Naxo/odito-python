@@ -28,13 +28,14 @@ if _PW_ROOT not in sys.path:
 from db import ai_pages  # V2 collection declared in db.py
 
 from .crawlability   import extract_crawlability
-from .schema         import extract_schema
+from .schema         import extract_schema, flatten_jsonld
 from .content        import extract_content
 from .faq            import extract_faq
 from .geo            import extract_geo
 from .technical      import extract_technical
 from .entities       import extract_entities
 from .site_structure import extract_site_structure
+from .eligibility    import extract_eligibility
 
 
 def _normalize_url(url: str) -> str:
@@ -47,6 +48,30 @@ def _normalize_url(url: str) -> str:
         return urlunparse((p.scheme.lower(), p.netloc.lower(), path, "", p.query, ""))
     except Exception:
         return url.strip()
+
+
+_CONFIRMED_LOCATION_SOURCES = {"user_entered", "google_places"}
+
+
+def business_context_from_project(project: dict[str, Any] | None) -> dict[str, Any]:
+    """Customer-confirmed business facts the V2 rules may rely on, from a SeoProject document.
+
+    Verified city precedence (GEO-063):
+      1. verified_business.city when the owner confirmed the Google Places
+         listing (confirmedByUser) — a Places locality is city-level;
+      2. otherwise target_city when location_source marks it confirmed.
+    target_city is deliberately second: it is free text the owner targets and
+    can be a neighbourhood (the Krishna Eye Centre project stores "parel"
+    there while its confirmed listing city is Mumbai).
+    """
+    project = project or {}
+    vb = project.get("verified_business") or {}
+    city, source = None, None
+    if vb.get("confirmedByUser") is True and isinstance(vb.get("city"), str) and vb["city"].strip():
+        city, source = vb["city"].strip(), "verified_business.city"
+    elif project.get("location_source") in _CONFIRMED_LOCATION_SOURCES and isinstance(project.get("target_city"), str) and project["target_city"].strip():
+        city, source = project["target_city"].strip(), "project.target_city"
+    return {"verified_city": city, "verified_city_source": source}
 
 
 def _safe_extract(label: str, func: Callable, *args, url: str = "?", **kwargs) -> dict:
@@ -115,15 +140,15 @@ def _enrich_from_raw_html(page_data: dict[str, Any]) -> None:
             page_data.setdefault("main_content", {})["text"] = body_text
 
         # ── structured_data: list of JSON-LD dicts ───────────────────────────
+        # @graph containers (Yoast / Rank Math emit one per page) are expanded
+        # into their nodes, the same shape the scraper's stored
+        # structured_data already has, so @type / @id lookups see every entity.
         if not has_structured_data:
             sd: list[dict] = []
             for script in soup.find_all("script", {"type": "application/ld+json"}):
                 try:
                     parsed = json.loads(script.string or "")
-                    if isinstance(parsed, list):
-                        sd.extend(parsed)
-                    elif isinstance(parsed, dict):
-                        sd.append(parsed)
+                    sd.extend(flatten_jsonld(parsed))
                 except (json.JSONDecodeError, TypeError):
                     pass
             page_data["structured_data"] = sd
@@ -231,6 +256,8 @@ def build_ai_page(
     project_id: Any,
     job_id: Any,
     site_structure_lookup: dict[str, dict] | None = None,
+    business_context: dict[str, Any] | None = None,
+    site_locale: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     Build a complete ai_pages document from scraper output.
@@ -243,6 +270,11 @@ def build_ai_page(
         site_structure_lookup: url -> {is_orphan, click_depth} map loaded
             once per job by the caller (see pipeline.run_v2_pipeline) —
             this function performs no crawl-graph query of its own.
+        business_context: optional customer-confirmed business facts loaded
+            once per job (see business_context_from_project); today only
+            {"verified_city", "verified_city_source"}, used by GEO-063.
+        site_locale: site-wide languages / hreflang use (extraction.locale),
+            used by GEO-065. None = unknown (only pages with tags are judged).
 
     Returns:
         ai_pages document dict (not yet persisted).
@@ -264,8 +296,10 @@ def build_ai_page(
     tech_sig    = _safe_extract("technical",    extract_technical,    enriched, domain_report, raw_html,                      url=url)
     faq_sig     = _safe_extract("faq",          extract_faq,          schema.get("faq_schema_pairs", []), enriched,           url=url)
     entity_sig  = _safe_extract("entities",     extract_entities,     enriched, schema, content_sig.get("internal_links", []), url=url)
-    geo_sig     = _safe_extract("geo",          extract_geo,          enriched, schema, raw_html, content_sig=content_sig,    url=url)
+    geo_sig     = _safe_extract("geo",          extract_geo,          enriched, schema, raw_html, content_sig=content_sig,
+                                business_context=business_context, site_locale=site_locale, url=url)
     site_struct_sig = _safe_extract("site_structure", extract_site_structure, site_structure_lookup or {}, url, url=url)
+    eligibility_sig = _safe_extract("eligibility", extract_eligibility, enriched, url, schema, tech_sig, url=url)
 
     # Normalize page_type from seo_page_data (stored as title-case "Contact",
     # "Homepage", etc. by context_enrichment.py) to lowercase canonical key.
@@ -289,6 +323,7 @@ def build_ai_page(
         "geo":          geo_sig,
         "technical":    tech_sig,
         "site_structure": site_struct_sig,
+        "eligibility":  eligibility_sig,
     }
 
 
@@ -298,13 +333,15 @@ def extract_and_save(
     project_id: Any,
     job_id: Any,
     site_structure_lookup: dict[str, dict] | None = None,
+    business_context: dict[str, Any] | None = None,
+    site_locale: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     Build the ai_pages document and upsert it into MongoDB.
 
     Returns the saved document (with _id).
     """
-    doc = build_ai_page(page_data, domain_report, project_id, job_id, site_structure_lookup)
+    doc = build_ai_page(page_data, domain_report, project_id, job_id, site_structure_lookup, business_context, site_locale)
     url = doc["url"]
 
     print(f"[V2] Saving ai_page: {url}")

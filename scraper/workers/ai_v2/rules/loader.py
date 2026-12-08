@@ -42,6 +42,13 @@ _ALL_RULES = (
 )
 
 
+from .retired import RETIRED_RULE_IDS
+
+_retired_registered = [r.RULE_ID for r in _ALL_RULES if r.RULE_ID in RETIRED_RULE_IDS]
+if _retired_registered:  # a retired rule must never come back into evaluation by accident
+    raise RuntimeError(f"Retired rule(s) registered in loader.py: {_retired_registered}")
+
+
 def load_all_rules() -> RuleRegistry:
     """
     Register every V2 rule and return the populated registry.

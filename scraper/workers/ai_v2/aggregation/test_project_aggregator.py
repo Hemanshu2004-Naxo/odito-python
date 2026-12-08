@@ -50,7 +50,12 @@ class FakeCollection:
 
     @staticmethod
     def _matches(doc, filt):
-        return all(doc.get(k) == v for k, v in filt.items())
+        def ok(actual, expected):
+            # Flat equality, plus the two operators aggregate_project() uses ($nin excludes retired rule IDs).
+            if isinstance(expected, dict) and set(expected) <= {"$in", "$nin"}:
+                return ("$in" not in expected or actual in expected["$in"]) and actual not in expected.get("$nin", [])
+            return actual == expected
+        return all(ok(doc.get(k), v) for k, v in filt.items())
 
     def find(self, filt=None):
         filt = filt or {}
@@ -226,6 +231,19 @@ class TestRegression(AggregatorTestCase):
         self.assertEqual(result["issues_summary"]["critical"], 1)
         self.assertEqual(result["issues_summary"]["high"], 1)
         self.assertEqual(result["issues_summary"]["total"], 2)
+
+    def test_retired_rule_issues_from_older_snapshots_are_not_counted(self):
+        # GEO-G3 (AggregateRating) is retired (rules/retired.py); an older
+        # snapshot's GEO-G3 issues must not inflate the actionable totals.
+        pid = self.ObjectId()
+        job = self.ObjectId()
+        self.ai_scores.docs.append(_score_doc(pid, job, "https://a.com/1"))
+        self.ai_issues.docs.append({"project_id": pid, "job_id": job, "severity": "medium", "rule_id": "GEO-G3"})
+        self.ai_issues.docs.append({"project_id": pid, "job_id": job, "severity": "medium", "rule_id": "GEO-062"})
+
+        result = project_aggregator.aggregate_project(pid, job)
+        self.assertEqual(result["issues_summary"]["medium"], 1)
+        self.assertEqual(result["issues_summary"]["total"], 1)
 
     def test_project_isolation_other_projects_scores_never_leak_in(self):
         pid = self.ObjectId()

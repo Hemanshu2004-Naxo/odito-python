@@ -430,11 +430,163 @@ def extract_metrics(pagespeed_data):
         metrics["opportunities"] = extract_opportunities(audits)
         metrics["diagnostics"]   = extract_diagnostics(audits)
 
+        # ── Explainer data (additive; old keys above stay byte-identical) ──
+        # Per-metric Lighthouse score (0..1) so the UI can show exactly how
+        # many of the 100 points each metric earned/lost.
+        for key, audit_id in _cwv.items():
+            if key in metrics["metrics"]:
+                metrics["metrics"][key]["score"] = audits.get(audit_id, {}).get("score")
+        metrics["score_weights"]  = extract_score_weights(categories)
+        metrics["audits"]         = extract_performance_audits(categories, audits)
+        metrics["lab_environment"] = extract_lab_environment(lr)
+
     except Exception as e:
         print(f"[ERROR] extract_metrics failed: {e}")
         metrics["error"] = str(e)
 
+    # Real-user (CrUX) data lives outside lighthouseResult, so it's extracted
+    # separately and never breaks the lab extraction above. None = Google has
+    # no field data for this URL/origin (low-traffic sites).
+    try:
+        metrics["field_data"] = extract_field_data(pagespeed_data)
+    except Exception as e:
+        print(f"[WARNING] extract_field_data failed: {e}")
+        metrics["field_data"] = None
+
     return metrics
+
+
+# ---------------------------------------------------------------------------
+# Explainer extraction (Lighthouse 10–13 compatible, driven by auditRefs)
+# ---------------------------------------------------------------------------
+
+_MAX_DETAIL_ITEMS = 20
+_MAX_DETAIL_STR = 400
+_MAX_DETAIL_DEPTH = 8
+# Groups that are not actionable findings (metrics are shown separately).
+_SKIP_GROUPS = {"metrics", "budgets"}
+# "hidden" audits that still carry real, useful evidence for the explainer.
+_HIDDEN_KEEP = {"server-response-time", "resource-summary", "redirects", "layout-shifts", "long-tasks"}
+
+
+def _trim(value, depth=0):
+    """Bound the size of a Lighthouse details object before storing it."""
+    if depth > _MAX_DETAIL_DEPTH:
+        return None
+    if isinstance(value, list):
+        return [_trim(v, depth + 1) for v in value[:_MAX_DETAIL_ITEMS]]
+    if isinstance(value, dict):
+        return {k: _trim(v, depth + 1) for k, v in value.items()}
+    if isinstance(value, str) and len(value) > _MAX_DETAIL_STR:
+        return value[:_MAX_DETAIL_STR] + "…"
+    return value
+
+
+def extract_score_weights(categories):
+    """Metric weights exactly as this Lighthouse version scored them."""
+    refs = (categories.get("performance") or {}).get("auditRefs") or []
+    return {r["id"]: r.get("weight", 0) for r in refs if r.get("weight", 0) > 0 and r.get("id")}
+
+
+def extract_performance_audits(categories, audits):
+    """
+    Every performance audit Lighthouse ran (insights, diagnostics, legacy
+    opportunities), read from the category's auditRefs instead of a
+    hard-coded list — Lighthouse 13 replaced most classic opportunities with
+    *-insight audits, which a fixed list silently missed.
+    """
+    refs = (categories.get("performance") or {}).get("auditRefs") or []
+    out = []
+    for ref in refs:
+        audit_id = ref.get("id")
+        group = ref.get("group") or ""
+        if not audit_id or group in _SKIP_GROUPS or (ref.get("weight") or 0) > 0:
+            continue
+        if group == "hidden" and audit_id not in _HIDDEN_KEEP:
+            continue
+        a = audits.get(audit_id)
+        if not a:
+            continue
+        mode = a.get("scoreDisplayMode")
+        if mode in ("notApplicable", "manual", "error"):
+            continue
+        raw_items = (a.get("details") or {}).get("items")
+        out.append({
+            # real number of offending items before the details are trimmed
+            "itemCount": len(raw_items) if isinstance(raw_items, list) else None,
+            "id": audit_id,
+            "group": group,
+            "title": a.get("title", audit_id),
+            "description": a.get("description", ""),
+            "score": a.get("score"),
+            "scoreDisplayMode": mode,
+            "displayValue": a.get("displayValue"),
+            "numericValue": a.get("numericValue"),
+            "numericUnit": a.get("numericUnit"),
+            "metricSavings": a.get("metricSavings"),
+            "details": _trim(a.get("details") or {}),
+        })
+    return out
+
+
+def extract_lab_environment(lr):
+    cfg = lr.get("configSettings") or {}
+    thr = cfg.get("throttling") or {}
+    env = lr.get("environment") or {}
+    return {
+        "lighthouse_version": lr.get("lighthouseVersion"),
+        "fetch_time": lr.get("fetchTime"),
+        "final_url": lr.get("finalDisplayedUrl") or lr.get("finalUrl"),
+        "form_factor": cfg.get("formFactor"),
+        "throttling_method": cfg.get("throttlingMethod"),
+        "rtt_ms": thr.get("rttMs"),
+        "throughput_kbps": thr.get("throughputKbps"),
+        "cpu_slowdown": thr.get("cpuSlowdownMultiplier"),
+        "benchmark_index": env.get("benchmarkIndex"),
+        # PSI omits throttling settings but names the emulated device here
+        "network_user_agent": env.get("networkUserAgent"),
+    }
+
+
+_FIELD_METRICS = {
+    "LARGEST_CONTENTFUL_PAINT_MS": "lcp",
+    "INTERACTION_TO_NEXT_PAINT": "inp",
+    "CUMULATIVE_LAYOUT_SHIFT_SCORE": "cls",
+    "FIRST_CONTENTFUL_PAINT_MS": "fcp",
+    "EXPERIMENTAL_TIME_TO_FIRST_BYTE": "ttfb",
+}
+
+
+def _field_block(block):
+    if not block or not isinstance(block.get("metrics"), dict) or not block["metrics"]:
+        return None
+    out = {"overall_category": block.get("overall_category"), "metrics": {}}
+    for crux_key, key in _FIELD_METRICS.items():
+        m = block["metrics"].get(crux_key)
+        if not m or m.get("percentile") is None:
+            continue
+        p = m["percentile"]
+        # CrUX reports CLS ×100 as an integer (12 == 0.12).
+        value = p / 100 if key == "cls" else p
+        out["metrics"][key] = {
+            "p75": value,
+            "category": m.get("category"),
+            "distribution": [d.get("proportion") for d in (m.get("distributions") or [])],
+        }
+    return out if out["metrics"] else None
+
+
+def extract_field_data(pagespeed_data):
+    """Chrome UX Report data (real visitors, 28-day window). Prefers URL-level."""
+    url_level = _field_block(pagespeed_data.get("loadingExperience"))
+    origin_level = _field_block(pagespeed_data.get("originLoadingExperience"))
+    if not url_level and not origin_level:
+        return None
+    return {
+        "scope": "url" if url_level else "origin",
+        "url": url_level,
+        "origin": origin_level,
+    }
 
 
 def extract_opportunities(audits):

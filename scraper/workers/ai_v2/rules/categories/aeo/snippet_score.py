@@ -3,7 +3,6 @@ AEO — Snippet Score card rules (3 rules).
 
 AEO-051  Bullet / Number Lists
 AEO-052  Comparison Tables
-AEO-054  Authoritative External Sources
 """
 
 from typing import Any
@@ -68,34 +67,7 @@ class RuleAEO052ComparisonTables(BaseRule):
         })
 
 
-class RuleAEO054AuthoritativeSources(BaseRule):
-    RULE_ID  = "AEO-054"
-    HUB, CARD, SEVERITY = "aeo", "snippet_score", "medium"
-    ISSUE_TITLE       = "No Authoritative External Sources Cited"
-    ISSUE_DESCRIPTION = "This page makes claims but cites no authoritative external sources (.gov, .edu, recognised industry authorities). AI quality evaluators weight citations as credibility signals."
-    RECOMMENDATION    = "Add 1-3 outbound links to authoritative sources that directly support your page's key claims."
-    EXPECTED_IMPACT   = "medium"
-    _MIN_AUTHORITY = 1
-
-    def evaluate(self, page: dict[str, Any]) -> RuleResult:
-        ext = page.get("content", {}).get("external_links", {})
-        authority_count = int(ext.get("authority", 0))
-        total_external  = int(ext.get("total", 0))
-        examples        = ext.get("authority_examples", [])
-        if authority_count >= self._MIN_AUTHORITY:
-            return self._pass({
-                "authority_links": authority_count,
-                "total_external": total_external,
-                "examples": examples,
-            })
-        return self._fail({
-            "authority_links": 0,
-            "total_external": total_external,
-        })
-
-
 RULES = [
     RuleAEO051Lists(),
     RuleAEO052ComparisonTables(),
-    RuleAEO054AuthoritativeSources(),
 ]

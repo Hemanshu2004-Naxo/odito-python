@@ -65,6 +65,54 @@ def _dedup_pages(pages: list[dict]) -> list[dict]:
     return list(seen.values())
 
 
+def _scraped_at(page: dict):
+    value = page.get("scraped_at") or page.get("scrapedAt")
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value.replace("Z", "+00:00")).replace(tzinfo=None)
+        except ValueError:
+            return None
+    return value if isinstance(value, datetime) else None
+
+
+def attach_later_crawl_failures(pages: list[dict], failures: list[dict]) -> int:
+    """Pure: set page["crawl_failure_after_scrape"] when an unresolved failure for the same URL
+    was recorded after that page copy was scraped. Returns how many pages were marked."""
+    latest: dict[str, dict] = {}
+    for f in failures:
+        if f.get("resolved") or not f.get("url") or not isinstance(f.get("failed_at"), datetime):
+            continue
+        key = _normalize_url(f["url"])
+        if key not in latest or f["failed_at"] > latest[key]["failed_at"]:
+            latest[key] = f
+    marked = 0
+    for page in pages:
+        f = latest.get(_normalize_url(page.get("url", "")))
+        scraped = _scraped_at(page)
+        if f and scraped and f["failed_at"].replace(tzinfo=None) > scraped.replace(tzinfo=None):
+            page["crawl_failure_after_scrape"] = {
+                "failure_type": f.get("failure_type"),
+                "http_status_code": f.get("http_status_code"),
+                "failed_at": f["failed_at"],
+            }
+            marked += 1
+    return marked
+
+
+def _attach_later_crawl_failures(project_oid, pages: list[dict]) -> None:
+    try:
+        from db import seo_page_failures
+        failures = list(seo_page_failures.find(
+            {"project_id": project_oid, "resolved": False},
+            {"url": 1, "failed_at": 1, "resolved": 1, "failure_type": 1, "http_status_code": 1},
+        ))
+        marked = attach_later_crawl_failures(pages, failures)
+        if marked:
+            print(f"[AI_V2] {marked} stored page(s) failed on a later crawl — treated as not live")
+    except Exception as err:
+        print(f"[AI_V2] Crawl failure lookup unavailable, continuing without it: {err}")
+
+
 class AIVisibilityJob(BaseModel):
     jobId: str
     projectId: str
@@ -164,6 +212,13 @@ def execute_ai_visibility_v2(job: AIVisibilityJob) -> dict:
         pages = _dedup_pages(pages)
         print(f"[AI_V2] Unique URLs after deduplication: {len(pages)}")
 
+        # seo_page_data keeps the last GOOD copy of a URL (upsert per URL), so a
+        # page that now 404s still has a stored 200 copy. Attach any unresolved
+        # crawl failure recorded AFTER that copy was scraped; eligibility then
+        # treats the page as not live (read-only lookup; a failed read only
+        # means pages are evaluated as before).
+        _attach_later_crawl_failures(project_oid, pages)
+
         if not pages:
             print("[AI_V2] No scraped pages found — aborting")
             _notify_node(
@@ -182,6 +237,37 @@ def execute_ai_visibility_v2(job: AIVisibilityJob) -> dict:
         # is already loaded once and threaded through.
         site_structure_lookup = build_site_structure_lookup(job.projectId)
 
+        # Customer-confirmed business facts (read once, read-only) — GEO-063
+        # uses the confirmed city instead of guessing it from page schema.
+        # A failed read must not stop the audit: the rule then falls back to
+        # the page's own schema city, or skips.
+        business_context = None
+        try:
+            from db import seoprojects
+            from scraper.workers.ai_v2.extraction.extractor import business_context_from_project
+            project_profile = seoprojects.find_one(
+                {"_id": project_oid},
+                {"verified_business.city": 1, "verified_business.confirmedByUser": 1, "target_city": 1, "location_source": 1},
+            )
+            business_context = business_context_from_project(project_profile)
+        except Exception as ctx_err:
+            print(f"[AI_V2] Business context unavailable, continuing without it: {ctx_err}")
+
+        # Site-wide language / hreflang use for GEO-065. A URL-scoped run only
+        # holds the verified page(s), so it reads the cheap locale fields of every
+        # stored page instead (read-only, no raw_html); a full audit already has them.
+        site_locale = None
+        try:
+            from scraper.workers.ai_v2.extraction.locale import build_site_locale_context
+            if url_filter:
+                site_pages = list(seo_page_data.find(
+                    {"projectId": project_oid},
+                    {"url": 1, "html_lang": 1, "lang": 1, "hreflang_present": 1, "hreflangs": 1},
+                ))
+                site_locale = build_site_locale_context(site_pages)
+        except Exception as locale_err:
+            print(f"[AI_V2] Site locale context unavailable, building from this run's pages: {locale_err}")
+
         project_doc = run_v2_pipeline(
             project_id=job.projectId,
             job_id=job.jobId,
@@ -189,6 +275,8 @@ def execute_ai_visibility_v2(job: AIVisibilityJob) -> dict:
             domain_report=domain_report,
             site_structure_lookup=site_structure_lookup,
             skip_project_aggregation=bool(getattr(job, 'batchId', None)),
+            business_context=business_context,
+            site_locale=site_locale,
         )
 
         duration_ms = int((datetime.utcnow() - start).total_seconds() * 1000)

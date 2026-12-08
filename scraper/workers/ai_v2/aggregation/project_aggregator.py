@@ -22,6 +22,7 @@ if _PW_ROOT not in sys.path:
 from db import ai_scores, ai_issues, ai_projects  # V2 collections
 
 from ..rules.registry import HUB_CARD_MAP
+from ..rules.retired  import RETIRED_RULE_IDS
 
 
 def _avg(values: list[float]) -> float:
@@ -105,11 +106,14 @@ def aggregate_project(project_id: Any, job_id: Any) -> dict[str, Any]:
     # Issue summary from ai_issues — project-wide, same reasoning as the
     # ai_scores read above: a job_id-scoped count would only reflect the
     # most recent job's issues, not the whole project's current issues.
+    # Retired rule IDs (rules/retired.py) can still sit in older snapshots'
+    # ai_issues; they are not actionable and must not inflate the counts.
     severity_counts: dict[str, int] = {}
     for sev in ("critical", "high", "medium", "low"):
         severity_counts[sev] = ai_issues.count_documents({
             "project_id": pid,
             "severity":   sev,
+            "rule_id":    {"$nin": sorted(RETIRED_RULE_IDS)},
         })
     total_issues = sum(severity_counts.values())
 

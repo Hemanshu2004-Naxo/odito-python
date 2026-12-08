@@ -40,6 +40,7 @@ from .extraction.extractor                import extract_and_save
 from .scoring.scorer                      import score_and_save
 from .issues.issue_engine                 import generate_and_save_issues, clear_domain_issues_for_job
 from .aggregation.project_aggregator      import aggregate_project
+from .extraction.locale                   import build_site_locale_context
 
 
 def run_v2_pipeline(
@@ -49,6 +50,8 @@ def run_v2_pipeline(
     domain_report: dict[str, Any],
     site_structure_lookup: dict[str, dict] | None = None,
     skip_project_aggregation: bool = False,
+    business_context: dict[str, Any] | None = None,
+    site_locale: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     Run the full V2 pipeline for all pages in a job.
@@ -70,12 +73,23 @@ def run_v2_pipeline(
             separate PROJECT_AI_AGGREGATION job, fired once per batch instead
             of once per page. Full Audit / single-URL verification (default
             False) are byte-identical to before.
+        business_context: optional customer-confirmed business facts (see
+            extraction.extractor.business_context_from_project), loaded once
+            by the caller. Optional/defaults to None: GEO-063 then falls back
+            to the city in the page's own clinic schema, or skips.
+        site_locale: languages / hreflang use across the WHOLE site (see
+            extraction.locale.build_site_locale_context). Built from page_docs
+            when omitted; a URL-scoped run should pass the site-wide one so a
+            single verified page is judged against the real site.
 
     Returns:
         The ai_projects aggregation document (or a zeroed stub when
         skip_project_aggregation is True — no aggregation was persisted).
     """
     site_structure_lookup = site_structure_lookup or {}
+    if site_locale is None:
+        site_locale = build_site_locale_context(page_docs)
+    print(f"[V2] Site locale: languages={site_locale.get('languages')} hreflang_pages={site_locale.get('pages_with_hreflang')}")
 
     # Step 1 — Load rules (idempotent if called multiple times).
     registry = load_all_rules()
@@ -98,7 +112,7 @@ def run_v2_pipeline(
             print(f"[V2] Processing page: {url}")
 
             # Step 2 — Extraction → ai_pages
-            page_doc = extract_and_save(page_data, domain_report, project_id, job_id, site_structure_lookup)
+            page_doc = extract_and_save(page_data, domain_report, project_id, job_id, site_structure_lookup, business_context, site_locale)
 
             # Step 3 — Rule evaluation
             rule_results = registry.evaluate_page(page_doc)
