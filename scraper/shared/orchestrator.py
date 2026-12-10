@@ -20,6 +20,8 @@ from .schema import extract_structured_data
 from .utils import create_content_hash
 from .intelligence import extract_seo_intelligence
 from .enhanced_seo_extraction import extract_enhanced_seo_signals
+from .page_structure_signals import extract_page_structure_signals
+from .json_ld import parse_json_ld_entries
 
 
 def extract_comprehensive_seo_data(html: str, base_url: str, response_headers: dict = None) -> dict:
@@ -70,6 +72,11 @@ def extract_comprehensive_seo_data(html: str, base_url: str, response_headers: d
         # 5. STRUCTURED DATA
         extract_structured_data(soup, seo_data)
 
+        # 5b. SINGLE JSON-LD PARSE, shared by the enhanced signal extractors (step 12) and the page
+        # structure signals (step 13). It MUST run before step 6: content analysis decomposes every
+        # <script> tag, so parsing later always found nothing (fixed 2026-12-10, rules 2026-12-10.2).
+        json_ld_entries = parse_json_ld_entries(soup)
+
         # 6. CONTENT ANALYSIS
         extract_content_analysis(soup, seo_data)
 
@@ -96,32 +103,13 @@ def extract_comprehensive_seo_data(html: str, base_url: str, response_headers: d
             seo_data, response_headers or {}, base_url
         )
 
-        # 11. SINGLE JSON-LD PARSE — shared across all enhanced signal extractors.
-        # Each entry: (raw_content: str, schemas: list[dict], is_valid_json: bool)
-        json_ld_entries = []
-        for script in soup.find_all('script', type='application/ld+json'):
-            try:
-                content = script.string.strip() if script.string else ''
-                if not content:
-                    continue
-                parsed = _json.loads(content)
-                schemas = []
-                if isinstance(parsed, dict):
-                    if '@graph' in parsed:
-                        g = parsed['@graph']
-                        schemas = g if isinstance(g, list) else [g]
-                    else:
-                        schemas = [parsed]
-                elif isinstance(parsed, list):
-                    schemas = parsed
-                json_ld_entries.append((content, schemas, True))
-            except (_json.JSONDecodeError, TypeError):
-                if 'content' in dir():
-                    json_ld_entries.append((content, [], False))
-
         # 12. ENHANCED SEO SIGNALS — stored at top level so rule-engine consumers
         # can access them via normalized.get("signal_key", {}) without path changes.
         seo_data.update(extract_enhanced_seo_signals(soup, html, base_url, json_ld_entries))
+
+        # 13. PAGE STRUCTURE SIGNALS (versioned rules, 2026-12-10): ordered heading outline with
+        # regions, rendered author boxes/bylines, page-level schema types + article authors.
+        seo_data['page_structure_signals'] = extract_page_structure_signals(soup, json_ld_entries)
 
         return seo_data
 

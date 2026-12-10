@@ -5,6 +5,11 @@ Rules for JSON-LD schema markup validation and optimization.
 
 import re
 from ..base_seo_rule import BaseSEORuleV2
+from ..structure_checks import (
+    check_author_photo, check_author_validation, check_heading_hierarchy,
+    check_invalid_schema_types, is_article_page,
+)
+from shared.seo_rules_version import SEO_RULES_VERSION
 import sys
 import os
 from urllib.parse import urlparse
@@ -916,6 +921,47 @@ class InvalidSchemaTypeRule(BaseSEORuleV2):
     description = "Detects schema types that don't match the page's detected content type"
 
     def evaluate(self, normalized, job_id, project_id, url):
+        signals = normalized.get("page_structure_signals") or {}
+        if not signals.get("version") or signals.get("error"):
+            # Page crawled before rules {SEO_RULES_VERSION}: old logic until it is re-crawled.
+            return self._legacy_evaluate(normalized, job_id, project_id, url)
+        page_type = _get_page_type(normalized)
+        if page_type == "generic":
+            return []
+        applicability = SCHEMA_APPLICABILITY.get(page_type, SCHEMA_APPLICABILITY["generic"])
+        not_applicable = applicability.get("not_applicable", frozenset())
+        if not not_applicable:
+            return []
+        invalid = check_invalid_schema_types(signals, not_applicable, UNIVERSAL_SCHEMAS)
+        if not invalid:
+            return []
+        page_display = _PAGE_TYPE_DISPLAY.get(page_type, page_type.capitalize())
+        recommended = applicability.get("recommended", frozenset())
+        suggested = ", ".join(sorted(recommended)[:3]) if recommended else "WebPage"
+        listed = ", ".join(invalid)
+        schema = signals.get("schema") or {}
+        return [self.create_issue(
+            job_id, project_id, url,
+            f"Invalid schema type for {page_display} page: {listed}",
+            f"Found: {listed} | Page type: {page_display}",
+            f"Use schema appropriate for {page_display} pages (e.g., {suggested})",
+            data_key="structured_data",
+            data_path="structured_data.invalid_type",
+            impact=(f"Declaring the page as {listed} on a {page_display} page confuses search engines "
+                    f"about page intent and may cause incorrect rich result eligibility."),
+            recommendation=f"Replace the page-level {listed} schema with a type that fits a {page_display} page.",
+            context={
+                "invalid_types": invalid,
+                "invalid_type": invalid[0],
+                "page_type": page_type,
+                "page_level_types": schema.get("page_level_types") or [],
+                "main_entity_types": schema.get("main_entity_types") or [],
+                "suggested": suggested,
+                "rules_version": SEO_RULES_VERSION,
+            },
+        )]
+
+    def _legacy_evaluate(self, normalized, job_id, project_id, url):
         issues = []
 
         page_type = _get_page_type(normalized)

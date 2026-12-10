@@ -293,6 +293,7 @@ class TestFailureHandling(unittest.TestCase):
 
 def _live_db():
     try:
+        import shared.test_db_guard  # noqa: F401  refuses odito_dev / remote MongoDB
         from pymongo import MongoClient
         from env_config import get_config  # project-standard URI resolution
         uri = get_config().get("database.uri")

@@ -1,0 +1,114 @@
+"""Page structure signals for one live page (Author & Schema Auto-Fix).
+
+POST /api/page-structure-signals
+  { "url": "https://site/post/", "bypass_cache": true, "check_urls": ["https://site/author/jane/"] }
+
+Runs the SAME extractor the SEO auditor uses (scraper/shared/page_structure_signals.py) on the page
+as a visitor sees it now, so the Node fix engine plans from - and verifies against - exactly what
+the auditor checks. `bypass_cache` adds a unique query parameter so page caches serve a fresh copy.
+`check_urls` (max 3, e.g. author archive pages) are fetched to report whether they load and whether
+they carry a noindex robots meta tag (X-Robots-Tag headers are not visible through safe_fetch).
+
+Every URL is untrusted: fetching goes through api.safe_fetch (DNS pinning, redirect re-validation,
+size cap). Gravatar existence checks send only the public hash already printed on the page.
+"""
+
+import logging
+import re
+import time
+from typing import Any, Callable, Dict, List, Optional
+from urllib.parse import urlencode, urlparse, urlunparse, parse_qsl
+
+from bs4 import BeautifulSoup
+from fastapi import APIRouter
+from pydantic import BaseModel
+
+from api.safe_fetch import FetchError, safe_fetch_html
+from scraper.shared.json_ld import parse_json_ld_entries
+from scraper.shared.page_structure_signals import extract_page_structure_signals
+
+logger = logging.getLogger(__name__)
+router = APIRouter()
+
+MAX_CHECK_URLS = 3
+CACHE_BUST_PARAM = "odito_verify"
+
+
+class PageStructureRequest(BaseModel):
+    url: str
+    bypass_cache: bool = True
+    check_urls: Optional[List[str]] = None
+
+
+class PageStructureResponse(BaseModel):
+    success: bool
+    data: Optional[Dict[str, Any]] = None
+    message: Optional[str] = None
+    error: Optional[str] = None
+
+
+def with_cache_bust(url: str, now: Optional[float] = None) -> str:
+    parts = urlparse(url)
+    query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k != CACHE_BUST_PARAM]
+    query.append((CACHE_BUST_PARAM, str(int((now or time.time()) * 1000))))
+    return urlunparse(parts._replace(query=urlencode(query)))
+
+
+def json_ld_entries(soup: BeautifulSoup) -> List[tuple]:
+    return parse_json_ld_entries(soup)
+
+
+def analyze_html(html: str, *, gravatar_checker: Any = "default") -> Dict[str, Any]:
+    soup = BeautifulSoup(html, "lxml")
+    entries = json_ld_entries(soup)
+    nodes: List[dict] = []
+    for _raw, schemas, ok in entries:
+        if ok:
+            nodes.extend(s for s in schemas if isinstance(s, dict))
+    meta = soup.find("meta", attrs={"name": re.compile(r"^description$", re.I)})
+    robots = soup.find("meta", attrs={"name": re.compile(r"^robots$", re.I)})
+    canonical = soup.find("link", rel="canonical")
+    return {
+        "signals": extract_page_structure_signals(soup, entries, gravatar_checker=gravatar_checker),
+        "graph": nodes,
+        "invalid_json_ld_blocks": sum(1 for _r, _s, ok in entries if not ok),
+        "meta_description": (meta.get("content") or "").strip() if meta else None,
+        "robots": (robots.get("content") or "").strip().lower() if robots else None,
+        "canonical": canonical.get("href") if canonical else None,
+        "title": soup.title.get_text(strip=True) if soup.title else None,
+    }
+
+
+async def check_url(url: str, fetch: Callable = safe_fetch_html) -> Dict[str, Any]:
+    try:
+        html = await fetch(url)
+    except FetchError as e:
+        return {"url": url, "ok": False, "indexable": None, "error": e.code, "message": e.message}
+    soup = BeautifulSoup(html, "lxml")
+    robots = soup.find("meta", attrs={"name": re.compile(r"^robots$", re.I)})
+    content = (robots.get("content") or "").lower() if robots else ""
+    return {"url": url, "ok": True, "indexable": "noindex" not in content, "robots": content or None}
+
+
+async def collect(req: PageStructureRequest, fetch: Callable = safe_fetch_html, gravatar_checker: Any = "default") -> Dict[str, Any]:
+    target = with_cache_bust(req.url) if req.bypass_cache else req.url
+    html = await fetch(target)
+    data = analyze_html(html, gravatar_checker=gravatar_checker)
+    data["url"] = req.url
+    data["fetched_url"] = target
+    data["checks"] = [await check_url(u, fetch) for u in (req.check_urls or [])[:MAX_CHECK_URLS]
+                      if isinstance(u, str) and u.strip()]
+    return data
+
+
+@router.post("/api/page-structure-signals", response_model=PageStructureResponse)
+async def page_structure_signals(request: PageStructureRequest):
+    if not request.url or not request.url.strip():
+        return PageStructureResponse(success=False, error="no_url", message="A page URL is required")
+    try:
+        return PageStructureResponse(success=True, data=await collect(request))
+    except FetchError as e:
+        return PageStructureResponse(success=False, error=e.code, message=e.message)
+    except Exception:
+        logger.exception("[PAGE_STRUCTURE] Unexpected error")
+        return PageStructureResponse(success=False, error="analysis_failed", message="The page could not be analyzed")

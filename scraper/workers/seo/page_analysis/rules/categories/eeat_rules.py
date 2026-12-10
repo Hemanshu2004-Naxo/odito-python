@@ -4,6 +4,11 @@ Rules for author information, expertise, content quality, and trust signals.
 """
 
 from ..base_seo_rule import BaseSEORuleV2
+from ..structure_checks import (
+    check_author_photo, check_author_validation, check_heading_hierarchy,
+    check_invalid_schema_types, is_article_page,
+)
+from shared.seo_rules_version import SEO_RULES_VERSION
 import re
 from urllib.parse import urlparse
 
@@ -143,8 +148,30 @@ class AuthorNameBioRule(BaseSEORuleV2):
     excluded_page_types = ['contact', 'privacy', 'terms', 'login']  # Exclude utility pages
 
     def evaluate(self, normalized, job_id, project_id, url):
+        signals = normalized.get("page_structure_signals") or {}
+        if not signals.get("version") or signals.get("error"):
+            # Page crawled before rules {SEO_RULES_VERSION}: old logic until it is re-crawled.
+            return self._legacy_evaluate(normalized, job_id, project_id, url)
+        if not is_article_page(signals, normalized):
+            return []
+        result = check_author_validation(signals)
+        if result["passed"]:
+            return []
+        return [self.create_issue(
+            job_id, project_id, url,
+            f"Author validation failed: {', '.join(result['reasons'])}",
+            result["visible_name"] or "None",
+            "Visible human author name and bio in an author box, matching the Person in the Article schema",
+            data_key="author_signals",
+            data_path="author_signals",
+            impact="Without a visible, named author and bio, content looks anonymous to readers and search engines, which weakens EEAT signals.",
+            recommendation="Show the author's real name and a short bio in an author box on the post, and make the Article schema's author a Person with the same name.",
+            context={**result, "rules_version": SEO_RULES_VERSION},
+        )]
+
+    def _legacy_evaluate(self, normalized, job_id, project_id, url):
         issues = []
-        
+
         # Multi-layer validation
         content = normalized.get("content", "")
         meta_tags = normalized.get("meta_tags", {})
@@ -309,8 +336,30 @@ class AuthorPhotoRule(BaseSEORuleV2):
     description = "Real author photos signal human expertise; stock images flag AI-generated content"
 
     def evaluate(self, normalized, job_id, project_id, url):
+        signals = normalized.get("page_structure_signals") or {}
+        if not signals.get("version") or signals.get("error"):
+            # Page crawled before rules {SEO_RULES_VERSION}: old logic until it is re-crawled.
+            return self._legacy_evaluate(normalized, job_id, project_id, url)
+        if not is_article_page(signals, normalized):
+            return []
+        result = check_author_photo(signals)
+        if result["passed"]:
+            return []
+        return [self.create_issue(
+            job_id, project_id, url,
+            "Author section missing real person photo",
+            result["reason"],
+            "Author box with a real photo of the author (alt text = author name), matching the Person in the Article schema",
+            data_key="images",
+            data_path="images.author_photo",
+            impact="Missing author photo reduces human expertise signals and may indicate anonymous or low-quality content.",
+            recommendation="Add a real photo of the author to the author box, with the author's name as alt text.",
+            context={**result, "rules_version": SEO_RULES_VERSION},
+        )]
+
+    def _legacy_evaluate(self, normalized, job_id, project_id, url):
         issues = []
-        
+
         content = normalized.get("content", "").lower()
         images = normalized.get("images", [])
         

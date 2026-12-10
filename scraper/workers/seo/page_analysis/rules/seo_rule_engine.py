@@ -9,6 +9,7 @@ from .seo_rule_registry import SEORuleRegistry
 from bson.objectid import ObjectId
 from typing import Dict, List, Any
 from .categories import register_all_seo_categories
+from shared.seo_rules_version import SEO_RULES_VERSION
 import os
 
 
@@ -190,7 +191,8 @@ class SEORuleEngine:
             "skipped_count": total_rules - applicable_rules,
             "unique_issues": len(deduplicated_issues),  # FIXED: Count unique issues
             "unique_recommendations": len(deduplicated_recommendations),  # FIXED: Count unique recommendations
-            "category_breakdown": category_stats
+            "category_breakdown": category_stats,
+            "rules_version": SEO_RULES_VERSION,
         }
 
         print(f"[SUMMARY] Total unique issues: {len(deduplicated_issues)} for {url}")

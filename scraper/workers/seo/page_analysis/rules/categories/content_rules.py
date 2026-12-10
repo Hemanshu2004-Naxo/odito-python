@@ -4,6 +4,11 @@ Rules for meta tags, titles, headings, and content quality.
 """
 
 from ..base_seo_rule import BaseSEORuleV2
+from ..structure_checks import (
+    check_author_photo, check_author_validation, check_heading_hierarchy,
+    check_invalid_schema_types, is_article_page,
+)
+from shared.seo_rules_version import SEO_RULES_VERSION
 
 
 class MultipleMetaDescriptionsRule(BaseSEORuleV2):
@@ -340,12 +345,50 @@ class HeadingHierarchySkippedRule(BaseSEORuleV2):
     description = "Skipped heading levels break document outline — hurts AEO and screen readers"
 
     def evaluate(self, normalized, job_id, project_id, url):
+        signals = normalized.get("page_structure_signals") or {}
+        if not signals.get("version") or signals.get("error"):
+            # Page crawled before rules {SEO_RULES_VERSION}: old logic until it is re-crawled.
+            return self._legacy_evaluate(normalized, job_id, project_id, url)
+        result = check_heading_hierarchy(signals)
+        issues = []
+        if result["content_errors"]:
+            errors_text = ", ".join(result["content_errors"])
+            issues.append(self.create_issue(
+                job_id, project_id, url,
+                f"Heading hierarchy errors detected: {errors_text}",
+                f"Hierarchy errors: {len(result['content_errors'])} | Sequence: {result['content_sequence']}",
+                "Proper sequential heading hierarchy in the main content (H1 → H2 → H3)",
+                data_key="headings",
+                data_path="headings.hierarchy",
+                impact="Skipped heading levels break document outline, confuse search engines about content structure, and hurt accessibility for screen readers.",
+                recommendation="Fix heading hierarchy in the page content so no level is skipped: H1 for the title, H2 for main sections, H3 for subsections.",
+                context={"errors": result["content_errors"], "outline": result["content_outline"],
+                         "region": "content", "rules_version": SEO_RULES_VERSION},
+            ))
+        if result["template_errors"]:
+            errors_text = ", ".join(result["template_errors"])
+            issues.append(self.create_issue(
+                job_id, project_id, url,
+                f"Heading hierarchy errors in site template: {errors_text}",
+                f"Template hierarchy errors: {len(result['template_errors'])}",
+                "Sequential heading levels in the header, menu, sidebar and footer",
+                data_key="headings",
+                data_path="headings.hierarchy.template",
+                impact="Skipped heading levels in the site template repeat on every page and make screen-reader navigation harder; they do not affect the page's own content outline.",
+                recommendation="Change the heading levels of the theme's header, sidebar or footer widgets in the theme or widget settings.",
+                context={"errors": result["template_errors"], "region": "template",
+                         "rules_version": SEO_RULES_VERSION},
+                severity="low",
+            ))
+        return issues
+
+    def _legacy_evaluate(self, normalized, job_id, project_id, url):
         issues = []
         headings = normalized.get("headings", [])
-        
+
         if not headings:
             return issues
-        
+
         # Enhanced hierarchy validation - track actual sequence
         hierarchy_errors = []
         previous_level = 0
