@@ -6,6 +6,7 @@ import requests
 import os
 from urllib.parse import urlparse, urljoin, urlunparse, unquote
 from config.config import SOCIAL_DOMAINS
+from shared.worker_auth import worker_headers
 
 
 def send_completion_callback(job_id, stats, result_data=None):
@@ -24,7 +25,7 @@ def send_completion_callback(job_id, stats, result_data=None):
             callback_payload["result_data"] = result_data
         
         # Fire-and-forget with short timeout
-        response = requests.post(node_url, json=callback_payload, timeout=5)
+        response = requests.post(node_url, json=callback_payload, headers=worker_headers(), timeout=5)
         print(f"✅ Successfully notified Node.js of job completion")
         
     except requests.exceptions.Timeout:
@@ -47,7 +48,7 @@ def send_failure_callback(job_id, error_message):
         fail_payload = {"error": error_message}
         
         # Fire-and-forget with short timeout
-        requests.post(node_fail_url, json=fail_payload, timeout=5)
+        requests.post(node_fail_url, json=fail_payload, headers=worker_headers(), timeout=5)
         print(f"✅ Notified Node.js of job failure")
         
     except requests.exceptions.Timeout:

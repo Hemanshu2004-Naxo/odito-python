@@ -10,6 +10,7 @@ import requests
 from urllib.parse import urlparse
 
 from dotenv import load_dotenv
+from shared.worker_auth import worker_headers
 load_dotenv()
 
 router = APIRouter()
@@ -46,7 +47,7 @@ def _emit_ws_event(project_id: str, event: str, payload: dict):
         requests.post(
             f"{_node_url()}/api/pagespeed/ws-event",
             json={"projectId": project_id, "event": event, "payload": payload},
-            timeout=5,
+            headers=worker_headers(), timeout=5,
         )
     except Exception as e:
         print(f"[WS] Failed to emit {event}: {e}")
@@ -57,7 +58,7 @@ def _mark_job_failed(job_id: str, error: str):
         requests.post(
             f"{_node_url()}/api/jobs/{job_id}/fail",
             json={"error": error},
-            timeout=10,
+            headers=worker_headers(), timeout=10,
         )
     except Exception as e:
         print(f"[CALLBACK] Failed to mark job failed | jobId={job_id} | {e}")
@@ -68,7 +69,7 @@ def _mark_job_complete(job_id: str, stats: dict):
         requests.post(
             f"{_node_url()}/api/jobs/{job_id}/complete",
             json={"stats": stats, "result_data": stats},
-            timeout=10,
+            headers=worker_headers(), timeout=10,
         )
     except Exception as e:
         print(f"[CALLBACK] Failed to mark job complete | jobId={job_id} | {e}")

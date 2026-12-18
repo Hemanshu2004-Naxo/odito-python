@@ -136,6 +136,7 @@ def select_urls_deterministically(urls_set, limit: int = 25) -> set:
 
 
 import os
+from shared.worker_auth import worker_headers
 
 import sys
 
@@ -245,7 +246,7 @@ class ProgressReporter:
                     "subtext": subtext,
                     "projectId": str(self.project_id) if self.project_id else None,
                 },
-                timeout=5,
+                headers=worker_headers(), timeout=5,
             )
         except Exception as e:
             print(f"⚠️ Failed to send progress update: {e}")
@@ -292,7 +293,7 @@ def send_progress_update(job_id: str, percentage: int, step: str, message: str, 
 
         
 
-        response = requests.post(progress_url, json=payload, timeout=5)
+        response = requests.post(progress_url, json=payload, headers=worker_headers(), timeout=5)
 
         response.raise_for_status()
 
@@ -991,7 +992,7 @@ def execute_link_discovery(job: LinkDiscoveryJob):
             callback_payload = {"stats": stats, "result_data": result_data}
 
             try:
-                response = requests.post(node_url, json=callback_payload, timeout=10)
+                response = requests.post(node_url, json=callback_payload, headers=worker_headers(), timeout=10)
                 response.raise_for_status()
             except Exception as callback_error:
                 print(f"❌ Failed to notify Node.js: {callback_error}")
@@ -1005,7 +1006,7 @@ def execute_link_discovery(job: LinkDiscoveryJob):
 
                     fail_payload = {"error": str(callback_error), "stats": stats}
 
-                    requests.post(node_fail_url, json=fail_payload, timeout=10)
+                    requests.post(node_fail_url, json=fail_payload, headers=worker_headers(), timeout=10)
                 except Exception as fail_error:
                     print(f"❌ Failed to mark job as failed: {fail_error}")
 
@@ -1023,7 +1024,7 @@ def execute_link_discovery(job: LinkDiscoveryJob):
 
                 fail_payload = {"error": str(callback_error), "stats": stats}
 
-                requests.post(node_fail_url, json=fail_payload, timeout=10)
+                requests.post(node_fail_url, json=fail_payload, headers=worker_headers(), timeout=10)
             except Exception as fail_error:
                 print(f"❌ Failed to mark job as failed: {fail_error}")
 
@@ -1072,7 +1073,7 @@ def execute_link_discovery(job: LinkDiscoveryJob):
             fail_payload = {"error": str(e)}
 
             try:
-                requests.post(node_fail_url, json=fail_payload, timeout=10)
+                requests.post(node_fail_url, json=fail_payload, headers=worker_headers(), timeout=10)
             except Exception as fail_error:
                 print(f"❌ Failed to mark job as failed: {fail_error}")
         except Exception as fail_error:

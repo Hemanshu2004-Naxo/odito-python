@@ -49,6 +49,15 @@ PAGE = ("<!DOCTYPE html><html lang='en'><head><title>Proxied page</title></head>
         + "</body></html>")
 
 
+def setUpModule():
+    """These tests crawl a server on this machine, which crawl_guard blocks (its own tests cover that)."""
+    from unittest import mock
+    from scraper.shared import crawl_guard
+    patcher = mock.patch.object(crawl_guard, "_host_is_public", lambda host: True)
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+
+
 class _Target(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass

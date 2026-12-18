@@ -50,6 +50,7 @@ from shared.context_enrichment import enrich_from_page_data
 
 from db import seo_internal_links, seo_page_data, seo_page_failures, jobs
 from config.config import USER_AGENTS
+from shared.worker_auth import worker_headers
 
 
 # ---------------------------------------------------------------------------
@@ -156,7 +157,7 @@ def send_progress_update(job_id: str, percentage: int, step: str, message: str, 
 
         
 
-        response = requests.post(progress_url, json=payload, timeout=5)
+        response = requests.post(progress_url, json=payload, headers=worker_headers(), timeout=5)
 
         response.raise_for_status()
 
@@ -946,6 +947,10 @@ def execute_page_scraping_logic(job: PageScrapingJob):
                 "resolved_by_attempt": None,
             })
 
+        # Verification scrapes (single-page URL Verification runs) fetch past page/CDN caches: they must
+        # see the page as it is now, e.g. right after Odito changed it.
+        cache_bypass = getattr(job, "mode", None) in ("url_verification", "verification")
+
         def scrape_single_url(url):
             """Scrape a single URL - optimized for concurrent processing"""
             nonlocal successful_pages, failed_pages, completed_pages
@@ -982,7 +987,7 @@ def execute_page_scraping_logic(job: PageScrapingJob):
                 # the previous abandoned-thread behavior, and consistent with
                 # how already-cancelled futures are handled further below.
                 _failure_info = {}
-                fetch_future = submit_in_scope(_FETCH_EXECUTOR, scrape_page_data, url, _failure_info)
+                fetch_future = submit_in_scope(_FETCH_EXECUTOR, scrape_page_data, url, _failure_info, cache_bypass=cache_bypass)
                 try:
                     page_data = fetch_future.result(timeout=120)
                 except concurrent.futures.TimeoutError:
@@ -1627,7 +1632,7 @@ def execute_page_scraping_logic(job: PageScrapingJob):
 
             
             # Fire-and-forget completion notification
-            response = requests.post(node_url, json=callback_payload, timeout=30)
+            response = requests.post(node_url, json=callback_payload, headers=worker_headers(), timeout=30)
             response.raise_for_status()
 
             print(f" Successfully notified Node.js of page scraping completion")
@@ -1684,7 +1689,7 @@ def execute_page_scraping_logic(job: PageScrapingJob):
 
             fail_payload = {"error": str(e)}
 
-            response = requests.post(node_fail_url, json=fail_payload, timeout=10)
+            response = requests.post(node_fail_url, json=fail_payload, headers=worker_headers(), timeout=10)
             response.raise_for_status()
 
         except requests.exceptions.Timeout:

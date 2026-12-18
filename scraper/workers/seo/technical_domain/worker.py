@@ -19,6 +19,7 @@ from scraper.workers.seo.technical_domain.ssl_checker import check_ssl_certifica
 from scraper.workers.seo.technical_domain.https_redirect_checker import check_https_redirect
 from scraper.workers.seo.technical_domain.ai_crawler_parser import parse_ai_crawler_signals
 from shared.framework_detector import framework_detector
+from shared.worker_auth import worker_headers
 
 
 
@@ -234,7 +235,7 @@ def execute_technical_domain(job):
         try:
             store_url = f"{node_backend_url}/api/jobs/domain-technical-report"
             print(f"[STEP 7] POST request to: {store_url}")
-            store_response = requests.post(store_url, json=report_data, timeout=10)
+            store_response = requests.post(store_url, json=report_data, headers=worker_headers(), timeout=10)
             print(f"[STEP 7] API response status: {store_response.status_code}")
             print(f"[STEP 7] API response body: {store_response.text[:200]}" if len(store_response.text) > 200 else f"[STEP 7] API response body: {store_response.text}")
             store_response.raise_for_status()
@@ -274,7 +275,7 @@ def execute_technical_domain(job):
             complete_response = requests.post(
                 complete_url,
                 json={"stats": stats},
-                timeout=10
+                headers=worker_headers(), timeout=10
             )
             print(f"[STEP 8] API response status: {complete_response.status_code}")
             print(f"[STEP 8] API response body: {complete_response.text[:200]}" if len(complete_response.text) > 200 else f"[STEP 8] API response body: {complete_response.text}")
@@ -289,7 +290,7 @@ def execute_technical_domain(job):
                 fail_response = requests.post(
                     fail_url,
                     json={"error": f"Completion reporting failed: {str(complete_error)}", "stats": stats},
-                    timeout=10
+                    headers=worker_headers(), timeout=10
                 )
                 print(f"[STEP 8] Failure fallback response status: {fail_response.status_code}")
             except Exception as fail_error:
@@ -341,7 +342,7 @@ def execute_technical_domain(job):
             fail_response = requests.post(
                 fail_url,
                 json={"error": str(e), "stats": {}},
-                timeout=10
+                headers=worker_headers(), timeout=10
             )
             print(f"[ERROR] Failure API response status: {fail_response.status_code}")
             print(f"[ERROR] ✅ Failure reported to Node.js")

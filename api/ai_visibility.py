@@ -10,6 +10,7 @@ import requests
 from bson.objectid import ObjectId
 from fastapi import APIRouter, Request
 from pydantic import BaseModel
+from shared.worker_auth import worker_headers
 
 router = APIRouter()
 
@@ -146,7 +147,7 @@ def _notify_node(job_id: str, endpoint: str, payload: dict) -> None:
     if not node_url:
         return
     try:
-        requests.post(f"{node_url}/api/jobs/{job_id}/{endpoint}", json=payload, timeout=10)
+        requests.post(f"{node_url}/api/jobs/{job_id}/{endpoint}", json=payload, headers=worker_headers(), timeout=10)
     except Exception:
         pass
 
@@ -159,7 +160,7 @@ def _send_progress(job_id: str, percentage: int, step: str, message: str) -> Non
         requests.post(
             f"{node_url}/api/jobs/{job_id}/progress",
             json={"percentage": percentage, "step": step, "message": message},
-            timeout=5,
+            headers=worker_headers(), timeout=5,
         )
     except Exception:
         pass

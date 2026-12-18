@@ -1,15 +1,21 @@
 fastapi
 uvicorn
 requests
-brotli
+brotli>=1.2.1
 httpx
 beautifulsoup4
 lxml
 selenium
-pymongo
+pymongo>=4.18.3,<5
 pydantic
 webdriver-manager
 playwright
 cryptography
-certifi
+certifi>=2026.10.18
 scrapy>=2.19,<3
+# Security floors for indirect dependencies
+dnspython>=2.9.2
+filelock>=4.3.0,<5
+soupsieve>=4.0.0,<5
+Twisted>=26.10.0
+urllib3>=2.8.0,<3

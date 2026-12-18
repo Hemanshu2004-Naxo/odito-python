@@ -46,6 +46,7 @@ class FakeCollection:
 
     def __init__(self):
         self.docs = []
+        self.calls = []
         self._next_id = 1
 
     @staticmethod
@@ -69,7 +70,18 @@ class FakeCollection:
         return None
 
     def count_documents(self, filt=None):
+        self.calls.append("count_documents")
         return len(self.find(filt))
+
+    def aggregate(self, pipeline):
+        """$match + {$group: {_id: "$field", count: {$sum: 1}}} — the one pipeline aggregate_project() runs."""
+        self.calls.append("aggregate")
+        docs = self.find(pipeline[0]["$match"])
+        field = pipeline[1]["$group"]["_id"].lstrip("$")
+        counts: dict = {}
+        for d in docs:
+            counts[d.get(field)] = counts.get(d.get(field), 0) + 1
+        return [{"_id": k, "count": v} for k, v in counts.items()]
 
     def find_one_and_update(self, filter, update, upsert=False, return_document=None):
         for d in self.docs:
@@ -244,6 +256,20 @@ class TestRegression(AggregatorTestCase):
         result = project_aggregator.aggregate_project(pid, job)
         self.assertEqual(result["issues_summary"]["medium"], 1)
         self.assertEqual(result["issues_summary"]["total"], 1)
+
+    def test_severity_summary_is_one_query_with_zero_filled_keys_in_order(self):
+        # N+1 guard: the four severities are counted by ONE $group aggregation, not four count_documents.
+        pid = self.ObjectId()
+        job = self.ObjectId()
+        self.ai_scores.docs.append(_score_doc(pid, job, "https://a.com/1"))
+        for sev in ("critical", "low", "low", "unknown"):
+            self.ai_issues.docs.append({"project_id": pid, "job_id": job, "severity": sev})
+        self.ai_issues.docs.append({"project_id": self.ObjectId(), "job_id": job, "severity": "high"})  # other project
+
+        summary = project_aggregator.aggregate_project(pid, job)["issues_summary"]
+        self.assertEqual(self.ai_issues.calls, ["aggregate"])
+        self.assertEqual([k for k in summary if k != "total"][-4:], ["critical", "high", "medium", "low"])
+        self.assertEqual((summary["critical"], summary["high"], summary["medium"], summary["low"], summary["total"]), (1, 0, 0, 2, 3))
 
     def test_project_isolation_other_projects_scores_never_leak_in(self):
         pid = self.ObjectId()

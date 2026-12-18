@@ -122,6 +122,27 @@ class ArticleApplicability(unittest.TestCase):
                                meta_tags={"article:published_time": ["2026-01-02T03:04:05+05:30"]})
         self.assertEqual(len(issues), 1)
 
+    # Rules 2026-12-14.1: Rank Math prints og:type "article" on ordinary WordPress Pages (naxonify.com
+    # /landing, /shop, /team, /services were all flagged). WordPress body classes decide first.
+    RANK_MATH_PAGE = dict(url="https://naxonify.com/landing", page_type="generic", og_tags={"type": "article"},
+                          meta_tags={"article:published_time": ["2026-01-02T03:04:05+00:00"]}, word_count=900,
+                          headings=[{"tag": "h1", "text": "Landing"}])
+
+    def test_wordpress_page_with_rank_math_og_type_article_is_not_an_article(self):
+        for classes in (["wp-singular", "page-template-default", "page", "page-id-10"], ["page-id-108", "nx-t-landing"]):
+            issues = self.run_rule(page_structure_signals={"version": 2, "body_classes": classes}, **self.RANK_MATH_PAGE)
+            self.assertEqual(issues, [], classes)
+
+    def test_wordpress_body_class_from_raw_html_when_signals_are_missing(self):
+        issues = self.run_rule(raw_html='<html><body class="page page-id-29 wp-embed-responsive"><h1>Services</h1></body></html>', **self.RANK_MATH_PAGE)
+        self.assertEqual(issues, [])
+
+    def test_wordpress_single_post_without_schema_is_still_flagged(self):
+        issues = self.run_rule(url="https://naxonify.com/technical-seo", page_type="generic",
+                               page_structure_signals={"version": 2, "body_classes": ["single", "single-post", "postid-335"]})
+        self.assertEqual(len(issues), 1)
+        self.assertIn("Article schema missing", issues[0]["issue_message"])
+
     def test_complete_existing_article_in_any_subtype_form_is_accepted(self):
         for t in ("Article", "BlogPosting", ["NewsArticle", "Article"], "TechArticle"):
             art = {"@type": t, "headline": "H", "datePublished": "2026-01-02", "dateModified": "2026-01-03"}

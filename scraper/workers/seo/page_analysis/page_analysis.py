@@ -16,6 +16,7 @@ import requests
 
 from db import seo_internal_links, seo_external_links, seo_social_links, seo_page_data, seo_page_issues, seo_page_performance, seo_page_summary, db
 from urllib.parse import urlparse
+from shared.worker_auth import worker_headers
 
 
 
@@ -122,7 +123,7 @@ def send_progress_update(job_id: str, percentage: int, step: str, message: str, 
 
         
 
-        response = requests.post(progress_url, json=payload, timeout=5)
+        response = requests.post(progress_url, json=payload, headers=worker_headers(), timeout=5)
 
         response.raise_for_status()
 
@@ -1145,7 +1146,7 @@ def send_completion_callback(job_id, stats, result_data=None):
 
         
 
-        response = requests.post(node_url, json=callback_payload, timeout=30)
+        response = requests.post(node_url, json=callback_payload, headers=worker_headers(), timeout=30)
 
         response.raise_for_status()
 
@@ -1182,7 +1183,7 @@ def send_failure_callback(job_id, error_message):
 
         fail_payload = {"error": error_message}
 
-        requests.post(node_fail_url, json=fail_payload, timeout=10)
+        requests.post(node_fail_url, json=fail_payload, headers=worker_headers(), timeout=10)
 
     except:
 
@@ -1445,7 +1446,7 @@ def send_crawl_summary(job_id, project_id, analysis_stats, analysis_duration_ms,
 
         
 
-        response = requests.post(summary_url, json=crawl_summary, timeout=30)
+        response = requests.post(summary_url, json=crawl_summary, headers=worker_headers(), timeout=30)
 
         response.raise_for_status()
 

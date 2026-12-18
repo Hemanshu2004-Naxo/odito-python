@@ -21,6 +21,7 @@ except ImportError:
 
 # Local imports
 from config.config import USER_AGENTS
+from .crawl_guard import assert_public_url, sandbox_args
 from db import seo_first_snapshot, seo_mainurl_snapshot
 from bson.objectid import ObjectId
 
@@ -194,7 +195,8 @@ def take_page_screenshot(url: str, job_id: str = None, project_id: str = None) -
         # Setup Chrome options
         options = Options()
         options.add_argument("--headless=new")
-        options.add_argument("--no-sandbox")
+        for arg in sandbox_args():
+            options.add_argument(arg)
         options.add_argument("--disable-dev-shm-usage")
         options.add_argument(f"user-agent={USER_AGENTS[0]}")
         
@@ -203,7 +205,9 @@ def take_page_screenshot(url: str, job_id: str = None, project_id: str = None) -
         driver.set_page_load_timeout(30)
         
         # Navigate to URL
+        assert_public_url(url)
         driver.get(url)
+        assert_public_url(driver.current_url)  # it may have redirected
         
         # Get final URL after redirects
         final_url = driver.current_url
@@ -325,7 +329,8 @@ def capture_homepage_screenshot(url: str, job_id: str, project_id: str) -> dict:
         # Setup Chrome options
         options = Options()
         options.add_argument("--headless=new")
-        options.add_argument("--no-sandbox")
+        for arg in sandbox_args():
+            options.add_argument(arg)
         options.add_argument("--disable-dev-shm-usage")
         options.add_argument(f"user-agent={USER_AGENTS[0]}")
         
@@ -334,7 +339,9 @@ def capture_homepage_screenshot(url: str, job_id: str, project_id: str) -> dict:
         driver.set_page_load_timeout(30)
         
         # Navigate to URL
+        assert_public_url(url)
         driver.get(url)
+        assert_public_url(driver.current_url)  # it may have redirected
         
         # Get final URL after redirects
         final_url = driver.current_url

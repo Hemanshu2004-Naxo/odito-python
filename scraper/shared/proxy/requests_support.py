@@ -15,6 +15,7 @@ from typing import Optional
 
 import requests
 
+from ..crawl_guard import assert_public_url, check_redirect
 from .manager import get_proxy_manager
 from .outcomes import record_exception, record_response
 
@@ -25,6 +26,8 @@ def request(method: str, url: str, *, project_id: Optional[str] = None,
             session: Optional[requests.Session] = None, report_blocks: bool = True,
             **kwargs) -> requests.Response:
     """``report_blocks=False``: 403/429 from this URL are not evidence against the proxy (third-party hosts)."""
+    assert_public_url(url)
+    kwargs.setdefault("hooks", {"response": check_redirect})
     proxy = get_proxy_manager().get_proxy(project_id)
     if proxy is not None:
         kwargs.setdefault("proxies", proxy.requests_proxies())

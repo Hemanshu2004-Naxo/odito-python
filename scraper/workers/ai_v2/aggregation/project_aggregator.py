@@ -108,13 +108,20 @@ def aggregate_project(project_id: Any, job_id: Any) -> dict[str, Any]:
     # most recent job's issues, not the whole project's current issues.
     # Retired rule IDs (rules/retired.py) can still sit in older snapshots'
     # ai_issues; they are not actionable and must not inflate the counts.
-    severity_counts: dict[str, int] = {}
-    for sev in ("critical", "high", "medium", "low"):
-        severity_counts[sev] = ai_issues.count_documents({
-            "project_id": pid,
-            "severity":   sev,
-            "rule_id":    {"$nin": sorted(RETIRED_RULE_IDS)},
-        })
+    # One $group aggregation for all four severities (was one count_documents per severity).
+    severities = ("critical", "high", "medium", "low")
+    grouped = {
+        row["_id"]: row["count"]
+        for row in ai_issues.aggregate([
+            {"$match": {
+                "project_id": pid,
+                "severity":   {"$in": list(severities)},
+                "rule_id":    {"$nin": sorted(RETIRED_RULE_IDS)},
+            }},
+            {"$group": {"_id": "$severity", "count": {"$sum": 1}}},
+        ])
+    }
+    severity_counts: dict[str, int] = {sev: grouped.get(sev, 0) for sev in severities}
     total_issues = sum(severity_counts.values())
 
     # overall_score = average of the three hub scores

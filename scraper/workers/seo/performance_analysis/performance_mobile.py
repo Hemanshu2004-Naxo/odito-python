@@ -8,6 +8,7 @@ from bson.objectid import ObjectId
 from bs4 import BeautifulSoup
 from pymongo import InsertOne
 from db import seo_page_performance, seo_page_data
+from shared.worker_auth import worker_headers
 
 
 # ---------------------------------------------------------------------------
@@ -123,7 +124,7 @@ def send_progress_update(job_id: str, percentage: int, step: str, message: str, 
             "subtext": subtext
         }
         
-        response = requests.post(progress_url, json=payload, timeout=5)
+        response = requests.post(progress_url, json=payload, headers=worker_headers(), timeout=5)
         response.raise_for_status()
         
         print(f"📊 Progress update sent: {percentage}% - {step}")
@@ -149,7 +150,7 @@ async def send_progress_update_async(job_id: str, percentage: int, step: str, me
             "subtext": subtext
         }
         
-        await async_post(progress_url, json=payload, timeout=5)
+        await async_post(progress_url, json=payload, headers=worker_headers(), timeout=5)
         print(f"📊 Progress update sent: {percentage}% - {step}")
         
     except Exception as e:
@@ -343,7 +344,7 @@ def send_completion_callback(job_id: str, stats: dict, result_data: dict):
         node_url = f"{node_backend_url}/api/jobs/{job_id}/complete"
         callback_payload = {"stats": stats, "result_data": result_data}
         
-        response = requests.post(node_url, json=callback_payload, timeout=10)
+        response = requests.post(node_url, json=callback_payload, headers=worker_headers(), timeout=10)
         response.raise_for_status()
         
         print(f"[API] PERFORMANCE_MOBILE completion sent | jobId={job_id}")
@@ -357,7 +358,7 @@ def send_completion_callback(job_id: str, stats: dict, result_data: dict):
                 raise Exception("NODE_BACKEND_URL is required")
             node_fail_url = f"{node_backend_url}/api/jobs/{job_id}/fail"
             fail_payload = {"error": str(callback_error), "stats": stats}
-            requests.post(node_fail_url, json=fail_payload, timeout=10)
+            requests.post(node_fail_url, json=fail_payload, headers=worker_headers(), timeout=10)
         except:
             print(f"[CRITICAL] Failed to mark job as failed | jobId={job_id}")
 
@@ -373,7 +374,7 @@ async def send_completion_callback_async(job_id: str, stats: dict, result_data: 
         node_url = f"{node_backend_url}/api/jobs/{job_id}/complete"
         callback_payload = {"stats": stats, "result_data": result_data}
         
-        await async_post(node_url, json=callback_payload, timeout=10)
+        await async_post(node_url, json=callback_payload, headers=worker_headers(), timeout=10)
         print(f"[API] PERFORMANCE_MOBILE completion sent | jobId={job_id}")
         
     except Exception as callback_error:
@@ -382,7 +383,7 @@ async def send_completion_callback_async(job_id: str, stats: dict, result_data: 
         try:
             node_fail_url = f"{node_backend_url}/api/jobs/{job_id}/fail"
             fail_payload = {"error": str(callback_error), "stats": stats}
-            await async_post(node_fail_url, json=fail_payload, timeout=10)
+            await async_post(node_fail_url, json=fail_payload, headers=worker_headers(), timeout=10)
         except:
             print(f"[CRITICAL] Failed to mark job as failed | jobId={job_id}")
 
@@ -396,7 +397,7 @@ def send_failure_callback(job_id: str, error: str):
         node_fail_url = f"{node_backend_url}/api/jobs/{job_id}/fail"
         fail_payload = {"error": error}
         
-        response = requests.post(node_fail_url, json=fail_payload, timeout=10)
+        response = requests.post(node_fail_url, json=fail_payload, headers=worker_headers(), timeout=10)
         response.raise_for_status()
         
         print(f"[API] PERFORMANCE_MOBILE failure sent | jobId={job_id}")
@@ -416,7 +417,7 @@ async def send_failure_callback_async(job_id: str, error: str):
         node_fail_url = f"{node_backend_url}/api/jobs/{job_id}/fail"
         fail_payload = {"error": error}
         
-        await async_post(node_fail_url, json=fail_payload, timeout=10)
+        await async_post(node_fail_url, json=fail_payload, headers=worker_headers(), timeout=10)
         print(f"[API] PERFORMANCE_MOBILE failure sent | jobId={job_id}")
         
     except Exception as callback_error:

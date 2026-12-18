@@ -26,6 +26,7 @@ from db import seo_page_data
 from scraper.shared.url_selector import get_top_urls
 from scraper.shared.http_client import get_http_client
 from scraper.shared.perf_tracker import PerformanceTracker, WorkerTimingContext
+from scraper.shared.crawl_guard import block_internal_requests, chrome_no_sandbox, sandbox_args
 from scraper.shared.proxy import get_proxy_manager, record_exception, record_response
 from scraper.shared.dom_stability import (
     wait_for_dom_stable,
@@ -36,6 +37,7 @@ from scraper.workers.seo.headless_accessibility.keyboard_audit import (
     AUDIT_BUDGET_S,
     run_keyboard_audit,
 )
+from shared.worker_auth import worker_headers
 
 
 # ---------------------------------------------------------------------------
@@ -241,6 +243,9 @@ async def _scan_single_url(browser, url, semaphore, perf_ctx=None, timeout_ms=30
                     with tracker.stage("resource_blocking"):
                         await setup_resource_blocking(page)
 
+                # Registered last, so it runs first; allowed requests continue to the resource blocking above.
+                await block_internal_requests(page)
+
                 # --- Navigation ---
                 with tracker.stage("navigation"):
                     try:
@@ -410,8 +415,6 @@ async def _run_accessibility_scan(job_id, project_id, urls, node_backend_url):
             browser = await pw.chromium.launch(
                 headless=True,
                 args=[
-                    "--no-sandbox",
-                    "--disable-setuid-sandbox",
                     "--disable-dev-shm-usage",
                     "--disable-gpu",
                     "--disable-blink-features=AutomationControlled",
@@ -422,7 +425,8 @@ async def _run_accessibility_scan(job_id, project_id, urls, node_backend_url):
                     "--disable-background-networking",
                     "--js-flags=--max-old-space-size=256",
                     "--window-size=1366,768"
-                ]
+                ] + sandbox_args(),
+                chromium_sandbox=not chrome_no_sandbox(),
             )
 
             try:
@@ -475,7 +479,7 @@ async def _run_accessibility_scan(job_id, project_id, urls, node_backend_url):
         }
         print(f"[HEADLESS_A11Y] Posting to storage endpoint | url={store_url} | resultsCount={len(all_results)}")
         http_client = get_http_client()
-        store_response = await http_client.post(store_url, json=store_payload, timeout=30)
+        store_response = await http_client.post(store_url, json=store_payload, headers=worker_headers(), timeout=30)
         
         # Validate response status
         if store_response.status_code == 200:
@@ -548,7 +552,7 @@ async def execute_headless_accessibility(job):
             print(f"[HEADLESS_A11Y] Calling completion endpoint | jobId={job_id} | timestamp={datetime.now(timezone.utc).isoformat()}")
             complete_url = f"{node_backend_url}/api/jobs/{job_id}/complete"
             http_client = get_http_client()
-            await http_client.post(complete_url, json={"stats": {"totalUrls": 0, "successCount": 0, "failedCount": 0}}, timeout=10)
+            await http_client.post(complete_url, json={"stats": {"totalUrls": 0, "successCount": 0, "failedCount": 0}}, headers=worker_headers(), timeout=10)
             print(f"[HEADLESS_A11Y] Completion endpoint called | jobId={job_id} | timestamp={datetime.now(timezone.utc).isoformat()}")
         except Exception:
             pass
@@ -578,7 +582,7 @@ async def execute_headless_accessibility(job):
             complete_response = await http_client.post(
                 complete_url,
                 json={"stats": stats},
-                timeout=10
+                headers=worker_headers(), timeout=10
             )
             complete_response.raise_for_status()
             print(f"[HEADLESS_A11Y] Job completion reported | jobId={job_id} | timestamp={datetime.now(timezone.utc).isoformat()}")
@@ -591,7 +595,7 @@ async def execute_headless_accessibility(job):
                 await http_client.post(
                     fail_url,
                     json={"error": f"Completion reporting failed: {str(complete_error)}", "stats": stats},
-                    timeout=10
+                    headers=worker_headers(), timeout=10
                 )
             except Exception:
                 pass
@@ -613,7 +617,7 @@ async def execute_headless_accessibility(job):
             await http_client.post(
                 fail_url,
                 json={"error": "Global timeout exceeded (30 minutes)", "stats": {"totalUrls": len(urls), "successCount": 0, "failedCount": len(urls)}},
-                timeout=10
+                headers=worker_headers(), timeout=10
             )
             print(f"[HEADLESS_A11Y] Timeout failure reported | jobId={job_id}")
         except Exception as fail_error:
@@ -635,7 +639,7 @@ async def execute_headless_accessibility(job):
             await http_client.post(
                 fail_url,
                 json={"error": str(e), "stats": {}},
-                timeout=10
+                headers=worker_headers(), timeout=10
             )
             print(f"[HEADLESS_A11Y] Failure reported | jobId={job_id}")
         except Exception as fail_error:

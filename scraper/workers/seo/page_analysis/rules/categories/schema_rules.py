@@ -7,9 +7,13 @@ import re
 from ..base_seo_rule import BaseSEORuleV2
 from ..structure_checks import (
     check_author_photo, check_author_validation, check_heading_hierarchy,
-    check_invalid_schema_types, is_article_page,
+    check_invalid_schema_types, is_article_page, wordpress_post_decision,
 )
 from shared.seo_rules_version import SEO_RULES_VERSION
+try:  # scraper/shared (the crawler's package); the bare path when run from inside scraper/
+    from scraper.shared.organization_entities import assess_structured_data, is_organization, is_person, source_label
+except ImportError:  # pragma: no cover
+    from shared.organization_entities import assess_structured_data, is_organization, is_person, source_label
 import sys
 import os
 from urllib.parse import urlparse
@@ -230,17 +234,37 @@ class OrganizationSchemaRule(BaseSEORuleV2):
         if canonicalized_elsewhere(url, normalized.get("canonical") or ""):
             return issues
 
+        # The shared detection (scraper/shared/organization_entities.py): every entity with the source that printed it.
+        # Pages crawled before it existed get the same rules on their stored structured data (source "unknown").
+        detection = normalized.get("organization_entities") or assess_structured_data(structured_data)
+
         # ── Locate this page's own entity ────────────────────────────────────
+        # A node typed Person is never the Organization, even as ["Person", "Organization"] (Rank Math's Person mode).
         org_schema = None
         for schema in structured_data:
             if not isinstance(schema, dict) or not _is_own_entity(schema, url):
                 continue
             types = _types_of(schema)
+            if is_person(types):
+                continue
             if satisfies_type(types, "LocalBusiness"):
                 org_schema = schema
                 break
-            if satisfies_type(types, "Organization") and org_schema is None:
+            if is_organization(types) and org_schema is None:
                 org_schema = schema
+        entity = None
+        if org_schema is not None:
+            entity = next((e for e in detection.get("organizations") or [] if org_schema.get("@id") and e.get("id") == org_schema.get("@id")), None) \
+                or detection.get("primary")
+        org_context = {
+            "status": detection.get("status"),
+            "source": (entity or {}).get("source"),
+            "sources": (entity or {}).get("sources") or [],
+            "entity_id": (entity or {}).get("id"),
+            "types": (entity or {}).get("types") or [],
+            "seo_plugin_person": detection.get("seo_plugin_person"),
+            "duplicate": bool(detection.get("duplicate")),
+        }
 
         norm_url = normalized.get("url", url)
         is_home = page_type in _ORG_APPLICABLE
@@ -259,17 +283,19 @@ class OrganizationSchemaRule(BaseSEORuleV2):
         # ── Missing entity ───────────────────────────────────────────────────
         if org_schema is None:
             if is_home:
+                person_by = detection.get("seo_plugin_person")
                 issues.append(self.create_issue(
                     job_id, project_id, url,
-                    "Missing Organization or LocalBusiness schema",
-                    "No entity schema found",
+                    # Rank Math / Yoast in Person mode publish the site as a person: say so, it is the real cause.
+                    f"No Organization schema ({source_label(person_by)} is set to Person)" if person_by else "Missing Organization or LocalBusiness schema",
+                    "Only a Person entity is published" if person_by else "No entity schema found",
                     "Organization or LocalBusiness JSON-LD with name, url, logo, sameAs, address",
                     data_key="structured_data",
                     data_path="structured_data.organization",
                     impact="Missing entity schema prevents AI and Knowledge Graph from properly identifying your brand, limiting entity recognition and authority building.",
                     recommendation="Add the site's primary entity to the homepage: Organization, or a LocalBusiness subtype (Hospital, MedicalClinic, ...) when the business has a physical location. Other pages reference it by @id.",
                     severity="high",
-                    context={**context_base, "schema_intent": "organization_schema", "scope": "site"},
+                    context={**context_base, "schema_intent": "organization_schema", "scope": "site", "organization": {**org_context, "status": "missing"}},
                 ))
             elif is_location:
                 if site is None:
@@ -290,6 +316,19 @@ class OrganizationSchemaRule(BaseSEORuleV2):
         recommended_fields = ["logo", "sameAs", "address"]
         missing_fields = [f for f in required_fields if not org_schema.get(f)]
         missing_recommended = [f for f in recommended_fields if not org_schema.get(f)]
+        if entity is not None:
+            # Copies of one entity (same @id) are merged by the detection: a field present on any copy counts.
+            missing_fields = list(entity.get("missing_required") or [])
+            missing_recommended = [f for f in missing_recommended if f == "sameAs"] + list(entity.get("missing_recommended") or [])
+        # The SEO plugin first, then whatever else prints a copy under the same @id.
+        printed_by = " and ".join(source_label(s) for s in sorted(org_context["sources"] or [org_context["source"]], key=lambda s: s in ("other", "microdata", "unknown")))
+        if (
+            not is_home and entity is not None and primary and primary.get("has_address")
+            and entity.get("id") and primary.get("id") == entity.get("id") and primary.get("url") != norm_url
+        ):
+            # This page prints a partial copy of the home page's entity (same @id): Google reads the address from there.
+            missing_recommended = [f for f in missing_recommended if f != "address"]
+        physical = bool((primary or {}).get("physical")) or satisfies_type(_types_of(org_schema), "LocalBusiness")
 
         if missing_fields:
             issues.append(self.create_issue(
@@ -302,23 +341,27 @@ class OrganizationSchemaRule(BaseSEORuleV2):
                 impact="Incomplete Organization schema reduces entity recognition and Knowledge Graph building effectiveness.",
                 recommendation="Add missing required fields to Organization schema for proper entity identification.",
                 severity="high",
-                context={**context_base, "schema_intent": "schema_already_present", "scope": "site"},
+                context={**context_base, "schema_intent": "schema_already_present", "scope": "site", "organization": {**org_context, "missing": missing_fields}},
             ))
 
         # sameAs is intentionally excluded here — SameAsArrayRule owns that check.
         non_sameas_missing = [f for f in missing_recommended if f != "sameAs"]
         if non_sameas_missing:
+            optional_note = "" if physical or "address" not in non_sameas_missing else \
+                " The address is optional for a business customers do not visit; add it only if you have a public location."
             issues.append(self.create_issue(
                 job_id, project_id, url,
-                f"Organization schema incomplete - missing recommended fields: {', '.join(non_sameas_missing)}",
-                f"Missing recommended: {non_sameas_missing}",
+                # A RECOMMENDED field (low priority), never worded like a required-field error.
+                f"Organization schema missing recommended field{'s' if len(non_sameas_missing) > 1 else ''}: {', '.join(non_sameas_missing)}",
+                f"Missing recommended: {', '.join(non_sameas_missing)} (entity {org_context['entity_id'] or 'without @id'} printed by {printed_by})",
                 f"Enhanced schema with: {', '.join(recommended_fields)}",
                 data_key="structured_data",
                 data_path="structured_data.organization.incomplete",
                 impact="Missing recommended fields weakens AI entity recognition and Knowledge Graph completeness.",
-                recommendation="Add logo and address information for comprehensive entity representation.",
+                recommendation=f"Add the {' and '.join(non_sameas_missing)} to the Organization entity printed by {printed_by}.{optional_note}",
                 severity="low",
-                context={**context_base, "schema_intent": "schema_already_present", "scope": "site"},
+                context={**context_base, "schema_intent": "schema_already_present", "scope": "site", "priority": "recommended",
+                         "organization": {**org_context, "missing": non_sameas_missing, "address_optional": not physical}},
             ))
 
         return issues
@@ -340,6 +383,11 @@ class OrganizationSchemaRule(BaseSEORuleV2):
 
 def _is_article_page(normalized: dict, page_type: str, url: str, structured_data: list) -> bool:
     """True only when the page itself shows it is an article (see ArticleSchemaRule)."""
+    # On WordPress the <body> classes decide first: Rank Math / Yoast print og:type "article" (and often
+    # article:published_time) on ordinary Pages, so those tags alone flagged /landing, /shop, /team as articles.
+    wp = wordpress_post_decision(normalized.get("page_structure_signals") or {}, normalized)
+    if wp is not None:
+        return wp["is_article"]
     if any(isinstance(s, dict) and satisfies_type(_types_of(s), "Article") for s in structured_data):
         return True
     og_type = ((normalized.get("og_tags") or {}).get("type") or "").strip().lower()
@@ -761,6 +809,35 @@ class AggregateRatingSchemaRule(BaseSEORuleV2):
         return issues
 
 
+def _merged_organizations(structured_data):
+    """
+    The page's Organization entities, one per @id: copies of one entity printed by different sources (e.g. Rank Math's
+    bare Organization and a header snippet's ProfessionalService, both @id <home>/#organization) are ONE entity, so their
+    sameAs / name / url are combined. Subtypes (ProfessionalService, Dentist, ...) count; a Person never does.
+    """
+    merged, order = {}, []
+    for node in structured_data or []:
+        if not isinstance(node, dict):
+            continue
+        types = _types_of(node)
+        if is_person(types) or not is_organization(types):
+            continue
+        key = node.get("@id") if isinstance(node.get("@id"), str) and node.get("@id") else f"__node_{len(order)}"
+        if key not in merged:
+            merged[key] = {"@type": [], "sameAs": []}
+            order.append(key)
+        entity = merged[key]
+        entity["@type"] = list(dict.fromkeys([*entity["@type"], *types]))
+        same_as = node.get("sameAs") or []
+        if isinstance(same_as, str):
+            same_as = [same_as]
+        entity["sameAs"] = list(dict.fromkeys([*entity["sameAs"], *[u for u in same_as if isinstance(u, str)]]))
+        for field in ("name", "url"):
+            if node.get(field) and not entity.get(field):
+                entity[field] = node.get(field)
+    return [merged[k] for k in order]
+
+
 class SameAsArrayRule(BaseSEORuleV2):
     rule_id = "sameas_array"
     rule_no = 101
@@ -773,13 +850,9 @@ class SameAsArrayRule(BaseSEORuleV2):
 
         structured_data = _get_structured_data(normalized)
 
-        for schema in structured_data:
-            schema_type = schema.get("@type")
-            if isinstance(schema_type, list):
-                if not any(t in ["Organization", "LocalBusiness"] for t in schema_type):
-                    continue
-            elif schema_type not in ["Organization", "LocalBusiness"]:
-                continue
+        for schema in _merged_organizations(structured_data):
+            types = _types_of(schema)
+            schema_type = "Organization" if "Organization" in types else ("LocalBusiness" if "LocalBusiness" in types else types[0])
 
             # Guard: only validate sameAs when required fields (name, url) are present.
             # If name or url are missing, OrganizationSchemaRule already reports the broader

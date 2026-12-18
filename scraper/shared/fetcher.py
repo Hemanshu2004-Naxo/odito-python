@@ -15,6 +15,8 @@ import threading
 import logging
 import warnings
 from collections import OrderedDict
+import secrets
+from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 from datetime import datetime
 import time
 
@@ -71,6 +73,7 @@ from .scrapy_fallback import fetch_html_scrapy, SCRAPY_AVAILABLE
 from .proxy import Outcome, current_project_id, get_proxy_manager, record_exception, record_response
 from .proxy.classify import classify_exception
 from .proxy import requests_support as proxy_http
+from .crawl_guard import assert_public_url, check_redirect, sandbox_args
 
 # Suppress BeautifulSoup XML parsing warnings
 warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
@@ -210,12 +213,42 @@ _audit_user_agent: str | None = None
 
 
 
+# ── Cache-bypassing fetch (verification scrapes) ─────────────────────────────────────────────
+# A verification scrape must see the page as it is now, not a page/CDN cache's older copy: every
+# engine requests the URL with a unique query parameter (page caches and CDNs key on the full URL,
+# so it is a cache miss) and Requests/Playwright also send no-cache request headers. The parameter is
+# never stored: callers keep the original URL and the returned final_url has it removed.
+CACHE_BYPASS_PARAM = "odito_verify"
+CACHE_BYPASS_HEADERS = {"Cache-Control": "no-cache", "Pragma": "no-cache"}
+
+
+def _without_bypass_param(query: str) -> list:
+    return [(k, v) for k, v in parse_qsl(query, keep_blank_values=True) if k != CACHE_BYPASS_PARAM]
+
+
+def cache_bypass_url(url: str, token: "str | None" = None) -> str:
+    """``url`` with a unique ``odito_verify`` query parameter (an existing one is replaced)."""
+    parts = urlsplit(url)
+    query = _without_bypass_param(parts.query)
+    query.append((CACHE_BYPASS_PARAM, token or secrets.token_hex(8)))
+    return urlunsplit(parts._replace(query=urlencode(query)))
+
+
+def strip_cache_bypass(url: "str | None") -> "str | None":
+    """``url`` without the ``odito_verify`` parameter (unchanged when it has none)."""
+    if not url or CACHE_BYPASS_PARAM not in url:
+        return url
+    parts = urlsplit(url)
+    return urlunsplit(parts._replace(query=urlencode(_without_bypass_param(parts.query))))
+
+
 def _is_js_cached(url: str) -> bool | None:
     """Return this exact URL's previously-recorded rendering decision.
 
     Returns None if this URL has never been evaluated before — callers must
     treat None as "unknown", not as False.
     """
+    url = strip_cache_bypass(url)
     with _render_decision_cache_lock:
         if url in _render_decision_cache:
             _render_decision_cache.move_to_end(url)
@@ -230,6 +263,7 @@ def _cache_js_domain(url: str, needs_js: bool = True):
     cache key is now the URL itself, not its domain — see module docstring
     above for why domain-wide caching was removed.
     """
+    url = strip_cache_bypass(url)
     with _render_decision_cache_lock:
         _render_decision_cache[url] = needs_js
         _render_decision_cache.move_to_end(url)
@@ -489,7 +523,8 @@ def detect_js_framework_early(html_snippet: str, resp_headers: dict = None) -> s
     return None
 
 
-def fetch_html_playwright(url: str, timeout: int = 30, user_agent: str = None, proxy=None) -> tuple[str, int, int, dict, str]:
+def fetch_html_playwright(url: str, timeout: int = 30, user_agent: str = None, proxy=None,
+                          extra_headers: "dict | None" = None) -> tuple[str, int, int, dict, str]:
     """Fetch HTML using Playwright for JavaScript rendering (preferred over Selenium).
 
     Uses a persistent, thread-local browser from the shared BrowserPool instead
@@ -520,6 +555,8 @@ def fetch_html_playwright(url: str, timeout: int = 30, user_agent: str = None, p
         pool = get_browser_pool()
 
         with pool.page(timeout_ms=timeout_ms, block_resources=True, user_agent=user_agent, proxy=proxy) as page:
+            if extra_headers:
+                page.set_extra_http_headers(extra_headers)
             response = page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
 
             # Intelligent readiness: wait for network to settle, bounded so we
@@ -621,7 +658,8 @@ def fetch_html_selenium(url: str, timeout: int = 30, acquire_timeout: "float | N
         start_time = time.time()
         options = Options()
         options.add_argument("--headless=new")
-        options.add_argument("--no-sandbox")
+        for arg in sandbox_args():
+            options.add_argument(arg)
         options.add_argument("--disable-dev-shm-usage")
         options.add_argument(f"user-agent={random.choice(USER_AGENTS)}")
         if proxy is not None:
@@ -684,7 +722,9 @@ def _download_html_streaming(url: str, headers: dict, timeout: int, max_bytes: i
     paying for a HEAD round-trip up front. Returns the requests.Response (with
     body already consumed) and the decoded HTML string.
     """
+    assert_public_url(url)
     res = _session.get(url, headers=headers, timeout=timeout, allow_redirects=True, stream=True,
+                       hooks={"response": check_redirect},
                        proxies=proxy.requests_proxies() if proxy is not None else None)
     try:
         if proxy is not None and res.status_code == 407:
@@ -745,9 +785,10 @@ class _FetchRun:
     so a failure in one layer can never mask or abort the next.
     """
 
-    def __init__(self, url: str, timeout: int, project_id: "str | None" = None):
+    def __init__(self, url: str, timeout: int, project_id: "str | None" = None, extra_headers: "dict | None" = None):
         self.url = url
         self.timeout = timeout
+        self.extra_headers = extra_headers
         # Which project's identity this fetch uses. The chain never picks a proxy itself - it asks the
         # ProxyManager, which answers the same for every engine until health forces a move.
         self.project_id = str(project_id) if project_id else current_project_id()
@@ -820,6 +861,9 @@ class _FetchRun:
         # Names are resolved at call time (module globals) so each engine
         # stays individually replaceable/patchable.
         if method == METHOD_PLAYWRIGHT:
+            if self.extra_headers:
+                return fetch_html_playwright(self.url, int(min(self.timeout * 3, remaining)),
+                                             user_agent=_get_request_ua(), proxy=proxy, extra_headers=self.extra_headers)
             return fetch_html_playwright(self.url, int(min(self.timeout * 3, remaining)),
                                          user_agent=_get_request_ua(), proxy=proxy)
         if method == METHOD_SELENIUM:
@@ -835,6 +879,7 @@ class _FetchRun:
         started = time.time()
         try:
             html, status, rt, hdrs, final_url = self._call_engine(method, remaining, proxy)
+            assert_public_url(final_url or self.url)  # the engine may have been redirected to an internal address
         except Exception as exc:  # each engine fails independently
             # (Selenium's local relay reports proxy faults itself; don't count Chrome's echo of them too)
             record_exception(proxy, exc, self.url, self.project_id,
@@ -887,7 +932,7 @@ class _FetchRun:
 
 
 def fetch_html_ex(url: str, timeout: int = 8, prefer_static_for_links: bool = False,
-                  project_id: "str | None" = None) -> FetchResult:
+                  project_id: "str | None" = None, extra_headers: "dict | None" = None) -> FetchResult:
     """Fetch a page through the fallback chain and return a normalized ``FetchResult``.
 
         1. Requests    - static fetch (pooled session, size cap, integrity check, 2 tries)
@@ -929,7 +974,8 @@ def fetch_html_ex(url: str, timeout: int = 8, prefer_static_for_links: bool = Fa
     except Exception as e:
         raise ValueError(f"URL parsing failed: {url} - {e}")
 
-    run = _FetchRun(url, timeout, project_id)
+    assert_public_url(url)
+    run = _FetchRun(url, timeout, project_id, extra_headers)
 
     # Step 1: Check if this is a Shopify site or cached for JS rendering
     # For Shopify sites, use Playwright directly (more reliable than HTTP)
@@ -969,6 +1015,8 @@ def fetch_html_ex(url: str, timeout: int = 8, prefer_static_for_links: bool = Fa
         "Connection": "keep-alive",
         "Upgrade-Insecure-Requests": "1"
     }
+    if extra_headers:
+        headers.update(extra_headers)
 
     # === PHASE 2: HTTP retry with exponential backoff ===
     # NOTE: the previous HEAD-before-GET probe was removed. We now stream the GET
@@ -1109,7 +1157,7 @@ def fetch_html_ex(url: str, timeout: int = 8, prefer_static_for_links: bool = Fa
 
 
 def fetch_html(url: str, timeout: int = 8, prefer_static_for_links: bool = False,
-               project_id: "str | None" = None) -> tuple[str, int, int, dict, str]:
+               project_id: "str | None" = None, cache_bypass: bool = False) -> tuple[str, int, int, dict, str]:
     """Primary HTML fetching: Requests -> Playwright -> Selenium -> Scrapy (see ``fetch_html_ex``).
 
     Returns: (html, status_code, response_time_ms, response_headers, final_url)
@@ -1117,4 +1165,11 @@ def fetch_html(url: str, timeout: int = 8, prefer_static_for_links: bool = False
     Raises FetchFailedError (every engine failed), InvalidHtmlContentError (a body arrived
     but no engine produced valid HTML) or ValueError (bad URL / oversized body).
     """
-    return fetch_html_ex(url, timeout, prefer_static_for_links, project_id).as_tuple()
+    if not cache_bypass:
+        return fetch_html_ex(url, timeout, prefer_static_for_links, project_id).as_tuple()
+    # Verification scrape: unique query parameter + no-cache headers on the request; the parameter
+    # is removed from the returned final_url (callers store the original URL).
+    result = fetch_html_ex(cache_bypass_url(url), timeout, prefer_static_for_links, project_id,
+                           extra_headers=dict(CACHE_BYPASS_HEADERS))
+    result.final_url = strip_cache_bypass(result.final_url) or url
+    return result.as_tuple()

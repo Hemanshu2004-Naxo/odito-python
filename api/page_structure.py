@@ -26,6 +26,7 @@ from pydantic import BaseModel
 from api.safe_fetch import FetchError, safe_fetch_html
 from scraper.shared.json_ld import parse_json_ld_entries
 from scraper.shared.page_structure_signals import extract_page_structure_signals
+from scraper.shared.organization_entities import detect_organization_entities
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -112,3 +113,36 @@ async def page_structure_signals(request: PageStructureRequest):
     except Exception:
         logger.exception("[PAGE_STRUCTURE] Unexpected error")
         return PageStructureResponse(success=False, error="analysis_failed", message="The page could not be analyzed")
+
+
+class OrganizationEntitiesRequest(BaseModel):
+    urls: List[str]
+    bypass_cache: bool = True
+
+
+MAX_ENTITY_URLS = 6
+
+
+async def collect_organization_entities(req: OrganizationEntitiesRequest, fetch: Callable = safe_fetch_html) -> Dict[str, Any]:
+    """The SAME detection the crawler stores for the audit (scraper/shared/organization_entities.py), on live pages."""
+    pages = []
+    for url in [u for u in (req.urls or []) if isinstance(u, str) and u.strip()][:MAX_ENTITY_URLS]:
+        target = with_cache_bust(url) if req.bypass_cache else url
+        try:
+            html = await fetch(target)
+        except FetchError as e:
+            pages.append({"url": url, "ok": False, "error": e.code, "message": e.message})
+            continue
+        pages.append({"url": url, "ok": True, "fetched_url": target, **detect_organization_entities(html)})
+    return {"pages": pages}
+
+
+@router.post("/api/organization-entities", response_model=PageStructureResponse)
+async def organization_entities(request: OrganizationEntitiesRequest):
+    if not request.urls:
+        return PageStructureResponse(success=False, error="no_url", message="At least one page URL is required")
+    try:
+        return PageStructureResponse(success=True, data=await collect_organization_entities(request))
+    except Exception:
+        logger.exception("[ORGANIZATION_ENTITIES] Unexpected error")
+        return PageStructureResponse(success=False, error="analysis_failed", message="The pages could not be analyzed")

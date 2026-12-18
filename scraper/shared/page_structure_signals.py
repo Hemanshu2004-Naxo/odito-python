@@ -87,6 +87,18 @@ def _inside_content_root(el: Tag) -> bool:
     return False
 
 
+# The wrapper themes print the post body (the_content) into. Narrower than the content region: comments,
+# related-post lists and the theme title can sit inside <main> too, but never inside this wrapper.
+_POST_BODY_CLASS = re.compile(
+    r'(^|\s)(entry-content|post-content|wp-block-post-content|et_pb_post_content|'
+    r'elementor-widget-theme-post-content|single-content|article-content|page-content)(\s|$)', re.I)
+
+
+def in_post_body(el: Tag) -> bool:
+    """True when the heading sits inside the theme's post-body wrapper (whole class token)."""
+    return any(isinstance(p, Tag) and _POST_BODY_CLASS.search(' '.join(p.get('class') or [])) for p in el.parents)
+
+
 def heading_region(el: Tag, page_has_content_root: bool) -> str:
     """Region of a heading: the first decisive ancestor wins, walking outwards."""
     for p in el.parents:
@@ -135,6 +147,7 @@ def extract_heading_outline(soup: BeautifulSoup) -> List[Dict[str, Any]]:
             'level': int(el.name[1]),
             'text': _clean(el.get_text(' '))[:300],
             'region': region,
+            'in_post_content': in_post_body(el),
             'hidden': _is_hidden(el),
         })
     return out
@@ -357,6 +370,40 @@ def analyze_schema(nodes: List[dict]) -> Dict[str, Any]:
     }
 
 
+def _schema_type_name(token: str) -> str:
+    """'https://schema.org/BlogPosting' / 'schema:BlogPosting' / 'BlogPosting' -> 'BlogPosting'."""
+    t = token.strip().rstrip('/')
+    t = t.rsplit('/', 1)[-1].rsplit('#', 1)[-1]
+    if ':' in t:
+        t = t.split(':', 1)[1]
+    return t if re.match(r'^[A-Z][A-Za-z]+$', t) else ''
+
+
+def extract_inline_schema(soup: BeautifulSoup) -> Dict[str, Any]:
+    """schema.org types declared as microdata (itemtype) or RDFa (typeof) in the HTML itself. Themes
+    such as Astra, GeneratePress and Genesis mark posts up this way; a JSON-LD Article added on top
+    would be a second Article for the same page."""
+    micro, rdfa = set(), set()
+    for el in soup.find_all(attrs={'itemtype': True}):
+        for tok in str(el.get('itemtype') or '').split():
+            if 'schema.org' in tok:
+                name = _schema_type_name(tok)
+                if name:
+                    micro.add(name)
+    for el in soup.find_all(attrs={'typeof': True}):
+        vocab = ''
+        for anc in [el, *el.parents]:
+            if isinstance(anc, Tag) and anc.get('vocab'):
+                vocab = str(anc.get('vocab'))
+                break
+        for tok in str(el.get('typeof') or '').split():
+            if 'schema.org' in tok or tok.startswith('schema:') or 'schema.org' in vocab:
+                name = _schema_type_name(tok)
+                if name:
+                    rdfa.add(name)
+    return {'microdata_types': sorted(micro), 'rdfa_types': sorted(rdfa)}
+
+
 def make_gravatar_checker(timeout: float = 3.0) -> Callable[[str], Optional[bool]]:
     """HEAD https://secure.gravatar.com/avatar/<hash>?d=404 — True = real image, False = none,
     None = could not tell. Cached per process; only the public hash already on the page is sent."""
@@ -403,6 +450,9 @@ def extract_page_structure_signals(soup: BeautifulSoup, json_ld_entries=None,
             'author_boxes': extract_author_boxes(soup, gravatar_checker),
             'bylines': extract_bylines(soup),
             'schema': analyze_schema(flatten_jsonld(json_ld_entries)),
+            'inline_schema': extract_inline_schema(soup),
+            # WordPress post/page markers ("single-post", "page", "page-id-N", ...): article_page_decision reads them.
+            'body_classes': [str(c) for c in ((soup.body.get('class') if soup.body else None) or [])],
         }
     except Exception as e:  # never break a crawl
         return {'version': SIGNALS_VERSION, 'error': str(e)}

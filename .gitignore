@@ -12,3 +12,6 @@ node_modules/
 
 # logs
 *.log
+# local env copies and virtualenv (security cleanup 2026-12)
+env.txt
+.venv/

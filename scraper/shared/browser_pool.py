@@ -35,11 +35,10 @@ except ImportError:  # pragma: no cover - environment dependent
     PLAYWRIGHT_AVAILABLE = False
 
 from config.config import USER_AGENTS
+from .crawl_guard import chrome_no_sandbox, is_allowed_url, sandbox_args
 
 # Chromium hardening / container-safety flags (unchanged from previous impl).
 _LAUNCH_ARGS = [
-    "--no-sandbox",
-    "--disable-setuid-sandbox",
     "--disable-dev-shm-usage",
     "--disable-gpu",
     "--disable-blink-features=AutomationControlled",
@@ -79,7 +78,7 @@ class BrowserPool:
     # ------------------------------------------------------------------ #
     def _new_browser(self) -> _ThreadBrowser:
         pw = sync_playwright().start()
-        browser = pw.chromium.launch(headless=True, args=_LAUNCH_ARGS)
+        browser = pw.chromium.launch(headless=True, args=_LAUNCH_ARGS + sandbox_args(), chromium_sandbox=not chrome_no_sandbox())
         tb = _ThreadBrowser(pw, browser)
         with self._registry_lock:
             self._registry.append(tb)
@@ -155,16 +154,19 @@ class BrowserPool:
             page = context.new_page()
             page.set_default_timeout(timeout_ms)
 
+            should_block_resource = lambda _url, _type: False
             if block_resources:
                 try:
                     from .dom_stability import should_block_resource
-                    page.route("**/*", lambda route: (
-                        route.abort()
-                        if should_block_resource(route.request.url, route.request.resource_type)
-                        else route.continue_()
-                    ))
                 except Exception:
                     pass  # Non-critical: render without resource blocking
+            # The address check is not optional, unlike resource blocking: a page must not reach internal services.
+            page.route("**/*", lambda route: (
+                route.abort()
+                if should_block_resource(route.request.url, route.request.resource_type)
+                or not is_allowed_url(route.request.url)
+                else route.continue_()
+            ))
 
             tb.pages_served += 1
             yield page

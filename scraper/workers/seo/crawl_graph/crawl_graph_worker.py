@@ -22,6 +22,7 @@ from bson.objectid import ObjectId
 
 from db import seo_page_data, seo_crawl_graph
 from scraper.shared.utils import normalize_url
+from shared.worker_auth import worker_headers
 
 
 def _identify_homepage(urls: list) -> str | None:
@@ -181,7 +182,7 @@ def execute_crawl_graph(job) -> dict:
                 "stats": stats,
                 "result_data": stats
             }
-            response = requests.post(complete_url, json=complete_payload, timeout=10)
+            response = requests.post(complete_url, json=complete_payload, headers=worker_headers(), timeout=10)
             response.raise_for_status()
             print(f"[CRAWL_GRAPH] Completion reported | jobId={job_id}")
         except requests.exceptions.Timeout:
@@ -205,7 +206,7 @@ def execute_crawl_graph(job) -> dict:
             requests.post(
                 fail_url,
                 json={"error": str(e), "stats": {}},
-                timeout=10
+                headers=worker_headers(), timeout=10
             )
             print(f"[CRAWL_GRAPH] Failure reported | jobId={job_id}")
         except Exception as fail_err:

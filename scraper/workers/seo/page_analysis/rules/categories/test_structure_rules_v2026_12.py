@@ -206,3 +206,49 @@ class VersionTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ArticlePageDecisionTests(unittest.TestCase):
+    """Author checks belong on single posts. Rank Math / Yoast put Article schema + og:type article on every
+    page (infiniiteglobal.com 2026-12-11: service, legal, contact and home pages were all checked)."""
+    ARTICLE = {'schema': {'article_count': 1}}
+    OG = {'meta_tags': {'og:type': ['article']}}
+
+    def decide(self, html='', page_type='', signals=None):
+        return sc.article_page_decision(signals if signals is not None else self.ARTICLE,
+                                        {**self.OG, 'raw_html': html, 'page_type': page_type})
+
+    def test_wordpress_page_with_article_schema_is_not_an_article(self):
+        d = self.decide('<html><body class="page-template-default page page-id-12 wp-custom-logo">', 'Service')
+        self.assertFalse(d['is_article'])
+        self.assertIn('"page"', d['reason'])
+
+    def test_wordpress_single_post_is_an_article_whatever_the_page_type(self):
+        self.assertTrue(self.decide('<body class="post-template-default single single-post postid-9">', 'Service')['is_article'])
+
+    def test_wordpress_home_blog_index_and_shop_are_not(self):
+        for cls in ('home page-template', 'blog', 'archive post-type-archive post-type-archive-product woocommerce-shop',
+                    'single single-product postid-5'):
+            self.assertFalse(self.decide(f'<body class="{cls}">', 'Generic')['is_article'], cls)
+
+    def test_without_wordpress_markers_the_page_type_decides(self):
+        for pt in ('Legal', 'Contact', 'Homepage', 'Service', 'Blog', 'Collection'):
+            self.assertFalse(self.decide('', pt)['is_article'], pt)
+        self.assertTrue(self.decide('', 'Article')['is_article'])
+
+    def test_generic_page_without_markers_keeps_the_schema_signal(self):
+        self.assertTrue(self.decide('', 'Generic')['is_article'])
+        self.assertFalse(sc.article_page_decision({'schema': {'article_count': 0}}, {'page_type': 'Generic'})['is_article'])
+
+    def test_body_classes_from_signals_win_over_raw_html(self):
+        sig = {**self.ARTICLE, 'body_classes': ['single-post']}
+        self.assertTrue(self.decide('<body class="page">', 'Service', sig)['is_article'])
+
+    def test_person_rule_skips_pages_that_are_not_articles(self):
+        from scraper.workers.seo.page_analysis.rules.categories.eeat_rules import PersonSchemaLinkedRule
+        normalized = {'raw_html': '<body class="page page-id-3">', 'page_type': 'Service', **self.OG,
+                      'page_structure_signals': self.ARTICLE,
+                      'structured_data': [{'@type': 'Person', 'name': 'infiniite'}]}
+        self.assertEqual(PersonSchemaLinkedRule().evaluate(normalized, JOB_ID, PROJECT_ID, 'https://x.test/seo-services'), [])
+        normalized['raw_html'] = '<body class="single single-post postid-4">'
+        self.assertTrue(PersonSchemaLinkedRule().evaluate(normalized, JOB_ID, PROJECT_ID, 'https://x.test/a-post'))

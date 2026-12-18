@@ -441,8 +441,12 @@ class PersonSchemaLinkedRule(BaseSEORuleV2):
 
     def evaluate(self, normalized, job_id, project_id, url):
         issues = []
+        # An author's Person belongs to articles. A site's own Person node (a sole trader's knowledge graph) on
+        # service, legal or contact pages is not an author, so those pages are not checked.
+        if not is_article_page(normalized.get("page_structure_signals") or {}, normalized):
+            return issues
         structured_data = normalized.get("structured_data", [])
-        
+
         # Enhanced validation for Person schema
         has_person_schema = False
         has_works_for = False

@@ -7,6 +7,8 @@ from bs4 import BeautifulSoup
 from urllib.parse import urlparse
 from dotenv import load_dotenv
 
+from api.safe_requests import safe_get
+
 # Load environment variables from .env
 load_dotenv()
 
@@ -38,7 +40,7 @@ def scrape_homepage(url: str, timeout: int = 6) -> dict:
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
             'Accept': '*/*'
         }
-        response = requests.get(url, headers=headers, timeout=timeout, allow_redirects=True)
+        response = safe_get(url, headers=headers, timeout=timeout)
         response.raise_for_status()
         
         # Capture final URL (after redirects) and headers
@@ -511,7 +513,7 @@ def check_robots_txt(url: str, timeout: int = 30) -> dict:
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
             'Accept': '*/*'
         }
-        response = requests.get(robots_url, headers=headers, timeout=timeout, allow_redirects=True)
+        response = safe_get(robots_url, headers=headers, timeout=timeout)
         
         return {
             'exists': response.status_code == 200,
@@ -536,7 +538,7 @@ def check_sitemap_xml(url: str, timeout: int = 30) -> dict:
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
             'Accept': '*/*'
         }
-        response = requests.get(sitemap_url, headers=headers, timeout=timeout, allow_redirects=True)
+        response = safe_get(sitemap_url, headers=headers, timeout=timeout)
         
         return {
             'exists': response.status_code == 200,
@@ -813,7 +815,7 @@ def check_llms_txt(url: str, timeout: int = 30) -> dict:
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
             'Accept': '*/*'
         }
-        response = requests.get(llms_url, headers=headers, timeout=timeout, allow_redirects=True)
+        response = safe_get(llms_url, headers=headers, timeout=timeout)
         
         return {
             'exists': response.status_code == 200,
@@ -1017,7 +1019,7 @@ def check_https_redirect(url: str, final_url: str, timeout: int = 30) -> dict:
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
                 'Accept': '*/*'
             }
-            response = requests.get(http_url, headers=headers, timeout=timeout, allow_redirects=True)
+            response = safe_get(http_url, headers=headers, timeout=timeout)
             
             return {
                 'redirects_to_https': response.url.startswith('https://'),

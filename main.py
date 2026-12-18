@@ -48,6 +48,7 @@ from api.website_extraction import router as website_extraction_router
 from api.logo_verification import router as logo_verification_router
 from api.page_structure import router as page_structure_router
 from api.ai_visibility import AIVisibilityJob
+from shared.worker_auth import WorkerAuthMiddleware, get_worker_secret, worker_headers
 
 # Configure logging to suppress third-party noise
 logging.getLogger("urllib3").setLevel(logging.WARNING)
@@ -108,6 +109,10 @@ async def lifespan(app: FastAPI):
         _log('WARN', f'Error closing Scrapy fallback worker: {e}')
 
 app = FastAPI(lifespan=lifespan)
+# Every route needs the shared worker secret except the health checks (see shared/worker_auth.py).
+app.add_middleware(WorkerAuthMiddleware)
+if not get_worker_secret():
+    _log('ERROR', 'WORKER_SHARED_SECRET is missing or shorter than 32 characters: no jobs can be claimed or received. Set the same value in odito_backend, python_workers and video.')
 
 # Thread-safe tracking for parallel jobs
 running_parallel_jobs = set()
@@ -182,7 +187,8 @@ async def poll_for_jobs():
                     http_client = get_http_client()
                     response = await http_client.get(
                         claim_url,
-                        params={'job_type': job_type}
+                        params={'job_type': job_type},
+                        headers=worker_headers()
                     )
 
                     if response.status_code == 200:
@@ -259,7 +265,8 @@ def normalize_job_to_model(job: dict, job_type: str):
             canonical_urls=input_data.get('canonical_urls', []),
             sourceJobId=input_data.get('source_job_id'),
             is_retry=input_data.get('is_retry', False),
-            retry_round=input_data.get('retry_round', 0)
+            retry_round=input_data.get('retry_round', 0),
+            mode=input_data.get('mode')
         )
     elif job_type == 'HEADLESS_ACCESSIBILITY':
         from api.headless_accessibility import HeadlessAccessibilityJob
@@ -492,7 +499,7 @@ def send_progress_update(job_id: str, percentage: int, step: str, message: str, 
             "message": message,
             "subtext": subtext
         }
-        response = requests.post(progress_url, json=payload, timeout=5)
+        response = requests.post(progress_url, json=payload, headers=worker_headers(), timeout=5)
         response.raise_for_status()
     except Exception as e:
         _log('WARN', f'Failed to send progress update: {e}')
@@ -511,7 +518,7 @@ def claim_job(request: JobClaimRequest):
             "job_type": request.job_type,
             "worker_id": request.worker_id
         }
-        response = requests.post(node_url, json=claim_payload, timeout=10)
+        response = requests.post(node_url, json=claim_payload, headers=worker_headers(), timeout=10)
         response.raise_for_status()
 
         result = response.json()
@@ -549,7 +556,7 @@ def test_node_connection():
     print(f"🧪 MANUAL TEST: Payload = {test_payload}")
 
     try:
-        response = requests.post(test_url, json=test_payload, timeout=10)
+        response = requests.post(test_url, json=test_payload, headers=worker_headers(), timeout=10)
         print(f"🧪 MANUAL TEST: Status = {response.status_code}")
         print(f"🧪 MANUAL TEST: Response = {response.text}")
         print(f"🧪 MANUAL TEST: Headers = {dict(response.headers)}")
@@ -565,4 +572,5 @@ if __name__ == "__main__":
     print("🚀 Worker ready to receive dispatched jobs from Node.js")
 
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    # Only the backend on this machine calls the worker. Set PYTHON_WORKER_HOST if it runs on another machine.
+    uvicorn.run(app, host=os.getenv("PYTHON_WORKER_HOST", "127.0.0.1"), port=8000)

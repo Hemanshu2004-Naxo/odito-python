@@ -64,15 +64,70 @@ def visible_author_box(signals: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return boxes[0] if boxes else None
 
 
-def is_article_page(signals: Dict[str, Any], normalized: Dict[str, Any], page_type: str = '') -> bool:
+# WordPress prints these on <body>: single posts get "single-post", pages "page page-id-N", the posts index
+# "blog", archives "archive" / "category" / "tag" / "author" / "date", WooCommerce shop pages "woocommerce-shop".
+_WP_NOT_POST_CLASSES = {'page', 'home', 'blog', 'archive', 'category', 'tag', 'author', 'date', 'search',
+                        'error404', 'post-type-archive', 'woocommerce-shop', 'single-product', 'tax-product_cat'}
+# Page types (shared/page_type_detector.py) that are never a single article. "blog" is the blog index.
+_NOT_ARTICLE_PAGE_TYPES = {'homepage', 'service', 'product', 'collection', 'faq', 'about', 'contact', 'pricing',
+                           'legal', 'listing', 'blog', 'location'}
+_BODY_CLASS_RE = re.compile(r'<body\b[^>]*\bclass\s*=\s*["\']([^"\']*)["\']', re.I)
+
+
+def body_classes_of(signals: Dict[str, Any], normalized: Dict[str, Any]) -> List[str]:
+    """<body> class tokens: from the signals when the crawler stored them, else from the stored raw HTML."""
+    found = signals.get('body_classes')
+    if isinstance(found, list):
+        return [str(c).lower() for c in found]
+    m = _BODY_CLASS_RE.search(normalized.get('raw_html') or '')
+    return m.group(1).lower().split() if m else []
+
+
+def wordpress_post_decision(signals: Dict[str, Any], normalized: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """What WordPress itself says through <body> classes: {is_article, reason}, or None when the page has no
+    WordPress post/page markers. Rank Math and Yoast put og:type "article" (and Article schema) on ordinary
+    Pages, so on WordPress these classes outrank both. Shared by the author rules and ArticleSchemaRule."""
+    classes = set(body_classes_of(signals, normalized))
+    if 'single-post' in classes:
+        return {'is_article': True, 'reason': 'WordPress marks it as a single post (body class "single-post")'}
+    wp_not_post = sorted(classes & _WP_NOT_POST_CLASSES) or sorted(c for c in classes if c.startswith('page-id-'))
+    if wp_not_post:
+        return {'is_article': False, 'reason': f'WordPress marks it as not a post (body class "{wp_not_post[0]}")'}
+    return None
+
+
+def article_page_decision(signals: Dict[str, Any], normalized: Dict[str, Any], page_type: str = '') -> Dict[str, Any]:
+    """Is this page a single article/blog post (where author checks belong)? Returns {is_article, reason}.
+
+    1. WordPress body classes decide when present: "single-post" = a post; "page", "home", "blog",
+       archives, shop = not a post. (Rank Math and Yoast add Article schema and og:type "article" to
+       every page, so neither signal alone means "post" on WordPress.)
+    2. Otherwise a detected page type that is never an article (service, legal, contact, homepage,
+       blog index, ...) = not a post.
+    3. Otherwise (no WordPress markers, generic page type): Article schema or og:type "article".
+    """
+    wp = wordpress_post_decision(signals, normalized)
+    if wp is not None:
+        return wp
+
+    pt =str(page_type or normalized.get('page_type') or '').strip().lower()
+    if pt in _NOT_ARTICLE_PAGE_TYPES:
+        return {'is_article': False, 'reason': f'detected page type is {pt}, not an article'}
+    if pt == 'article':
+        return {'is_article': True, 'reason': 'detected page type is article'}
+
     if (signals.get('schema') or {}).get('article_count', 0) > 0:
-        return True
+        return {'is_article': True, 'reason': 'Article schema on a page with no other page type'}
     meta = normalized.get('meta_tags') or {}
     og = meta.get('og:type') or meta.get('og_type') or []
     og = og[0] if isinstance(og, list) and og else og
     if isinstance(og, str) and og.strip().lower() == 'article':
-        return True
-    return page_type == 'article'
+        return {'is_article': True, 'reason': 'og:type "article" on a page with no other page type'}
+    return {'is_article': False, 'reason': 'no sign that this is an article'}
+
+
+def is_article_page(signals: Dict[str, Any], normalized: Dict[str, Any], page_type: str = '') -> bool:
+    return article_page_decision(signals, normalized, page_type)['is_article']
 
 
 def schema_person_for(signals: Dict[str, Any], name: str) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:

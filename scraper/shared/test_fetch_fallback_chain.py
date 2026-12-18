@@ -68,6 +68,15 @@ def engine_result(html=RENDERED_HTML, status=200, rt=50, headers=None, final_url
     return (html, status, rt, headers or {}, final_url)
 
 
+def setUpModule():
+    """These tests crawl a server on this machine, which crawl_guard blocks (its own tests cover that)."""
+    from unittest import mock
+    from scraper.shared import crawl_guard
+    patcher = mock.patch.object(crawl_guard, "_host_is_public", lambda host: True)
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+
+
 class ChainTestBase(unittest.TestCase):
     """Patches availability flags/switches and silences + captures the log output."""
 

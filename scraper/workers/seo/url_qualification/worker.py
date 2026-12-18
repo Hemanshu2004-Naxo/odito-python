@@ -53,6 +53,7 @@ import os
 import time
 import asyncio
 import httpx
+from scraper.shared.crawl_guard import httpx_request_hook
 from scraper.shared.proxy.httpx_support import httpx_client_kwargs
 import requests
 from datetime import datetime, timezone
@@ -63,6 +64,7 @@ from bson.objectid import ObjectId
 from scraper.shared.url_selector import get_candidate_pool
 from scraper.shared.utils import normalize_url
 from db import seo_audit_url_pool
+from shared.worker_auth import worker_headers
 
 
 # ---------------------------------------------------------------------------
@@ -396,6 +398,7 @@ async def _run_probes(
     async with httpx.AsyncClient(
         headers={"User-Agent": "Mozilla/5.0 (compatible; OditoQualifier/1.0)"},
         timeout=httpx.Timeout(timeout_s + 2.0),
+        event_hooks={"request": [httpx_request_hook]},  # every redirect hop too
         **httpx_client_kwargs(project_id),
     ) as client:
         results = await asyncio.gather(
@@ -632,7 +635,7 @@ def _send_completion(job_id: str, node_backend_url: str, result_data: dict):
         resp = requests.post(
             url,
             json={"stats": result_data, "result_data": result_data},
-            timeout=30,
+            headers=worker_headers(), timeout=30,
         )
         resp.raise_for_status()
         print(f"[URL_QUAL] Completion callback sent | jobId={job_id}")
@@ -664,7 +667,7 @@ def _patch_reachability_stats(project_id: str, node_backend_url: str, result_dat
                 "lowPriorityUrls": result_data.get("lowPriorityUrls", 0),
                 "rejectedUrls": result_data.get("rejectedUrls", 0),
             },
-            timeout=10,
+            headers=worker_headers(), timeout=10,
         )
         print(f"[URL_QUAL] Reachability stats patch | status={resp.status_code}")
     except Exception as exc:

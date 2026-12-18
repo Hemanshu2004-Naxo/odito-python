@@ -22,6 +22,9 @@ from .intelligence import extract_seo_intelligence
 from .enhanced_seo_extraction import extract_enhanced_seo_signals
 from .page_structure_signals import extract_page_structure_signals
 from .json_ld import parse_json_ld_entries
+from .organization_entities import detect_organization_entities
+import logging
+logger = logging.getLogger(__name__)
 
 
 def extract_comprehensive_seo_data(html: str, base_url: str, response_headers: dict = None) -> dict:
@@ -71,6 +74,12 @@ def extract_comprehensive_seo_data(html: str, base_url: str, response_headers: d
 
         # 5. STRUCTURED DATA
         extract_structured_data(soup, seo_data)
+        # 5a. Organization entities WITH the source that printed each (Rank Math / Yoast / theme snippet ...): the audit's
+        # OrganizationSchemaRule and the Node fix engine (/api/organization-entities) use the same function.
+        try:
+            seo_data["organization_entities"] = detect_organization_entities(soup)
+        except Exception as exc:  # never fail a crawl over this
+            logger.warning("organization entity detection failed: %s", exc)
 
         # 5b. SINGLE JSON-LD PARSE, shared by the enhanced signal extractors (step 12) and the page
         # structure signals (step 13). It MUST run before step 6: content analysis decomposes every
@@ -183,7 +192,7 @@ def _classify_fetch_exception(e: Exception) -> dict:
     return {"failure_type": "UNEXPECTED_EXCEPTION", "error_message": str(e)[:500]}
 
 
-def scrape_page_data(url: str, failure_info: Optional[dict] = None) -> dict:
+def scrape_page_data(url: str, failure_info: Optional[dict] = None, cache_bypass: bool = False) -> dict:
     """
     Scrape comprehensive SEO data from a single URL.
     Uses existing fetch_html logic with JS detection and Selenium fallback.
@@ -193,10 +202,14 @@ def scrape_page_data(url: str, failure_info: Optional[dict] = None) -> dict:
     returns None. Purely additive and backward compatible — every existing
     caller that omits this argument sees identical behavior/return values
     to before; only a caller that passes a dict gets failure detail.
+
+    cache_bypass: verification scrapes fetch past page/CDN caches (unique query
+    parameter + no-cache headers, see fetcher.fetch_html); the stored URL and
+    final_url never carry that parameter.
     """
     try:
         # Use existing fetch_html function (includes JS detection and Selenium fallback)
-        html, status_code, response_time, response_headers, _final_url = fetch_html(url, timeout=30)
+        html, status_code, response_time, response_headers, _final_url = fetch_html(url, timeout=30, cache_bypass=cache_bypass)
 
         if status_code != 200 or not html:
             if failure_info is not None:

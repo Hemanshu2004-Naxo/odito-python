@@ -20,6 +20,9 @@ class PageScrapingJob(BaseModel):
     # retry_round is 1-indexed (1 = first retry round); 0 means "not a retry".
     is_retry: bool = False
     retry_round: int = 0
+    # input_data.mode of the Job ('url_verification' for a single-page verification run, None for a
+    # full audit). Verification scrapes bypass page/CDN caches.
+    mode: str | None = None
 
 @router.post("/jobs/page-scraping")
 def handle_page_scraping(job: PageScrapingJob):

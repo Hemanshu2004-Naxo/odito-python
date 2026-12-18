@@ -122,7 +122,13 @@ def prepare_site_entities(pages: list, *, normalize_url=lambda u: u) -> dict:
                     "has_address": has_address(node),
                 }
                 prev = entity_pages.get(norm)
-                if prev is None or (info["physical"] and not prev["physical"]):
+                if prev is not None and info["id"] and prev["id"] == info["id"]:
+                    # Copies of ONE entity (same @id, e.g. Rank Math + a header snippet): a field on any copy counts.
+                    info["has_address"] = info["has_address"] or prev["has_address"]
+                    info["physical"] = info["physical"] or prev["physical"]
+                    info["types"] = list(dict.fromkeys([*prev["types"], *info["types"]]))
+                    entity_pages[norm] = info
+                elif prev is None or (info["physical"] and not prev["physical"]):
                     entity_pages[norm] = info
                 if info["id"] and info["id"] not in ids:
                     ids.append(info["id"])

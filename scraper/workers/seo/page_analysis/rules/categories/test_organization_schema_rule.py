@@ -95,7 +95,8 @@ class CaseC_OnlyRecommendedFieldMissing(unittest.TestCase):
         issue = issues[0]
         self.assertEqual(issue["severity"], "low")
         self.assertEqual(issue["data_path"], "structured_data.organization.incomplete")
-        self.assertIn("missing recommended fields: address", issue["issue_message"])
+        # 2026-12-14.2: worded as ONE recommended field, never like a required-field error.
+        self.assertEqual("Organization schema missing recommended field: address", issue["issue_message"])
         self.assertNotIn("Missing Organization", issue["issue_message"])
 
     def test_matches_live_oditoai_homepage_schema(self):
