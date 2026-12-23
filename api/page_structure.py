@@ -26,7 +26,8 @@ from pydantic import BaseModel
 from api.safe_fetch import FetchError, safe_fetch_html
 from scraper.shared.json_ld import parse_json_ld_entries
 from scraper.shared.page_structure_signals import extract_page_structure_signals
-from scraper.shared.organization_entities import detect_organization_entities
+from scraper.shared.organization_entities import detect_organization_entities, sourced_nodes_from_soup
+from shared.page_schema_type import page_schema_verdict
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -59,6 +60,17 @@ def json_ld_entries(soup: BeautifulSoup) -> List[tuple]:
     return parse_json_ld_entries(soup)
 
 
+def schema_sources(soup: BeautifulSoup) -> List[Dict[str, Any]]:
+    """Who prints each schema node: rank_math | yoast | aioseo | odito | other (theme or snippet) | microdata."""
+    out = []
+    for node, source in sourced_nodes_from_soup(soup):
+        types = node.get("@type")
+        types = [t for t in (types if isinstance(types, list) else [types]) if isinstance(t, str)]
+        if types:
+            out.append({"id": node.get("@id") if isinstance(node.get("@id"), str) else None, "types": types, "source": source})
+    return out[:200]
+
+
 def analyze_html(html: str, *, gravatar_checker: Any = "default") -> Dict[str, Any]:
     soup = BeautifulSoup(html, "lxml")
     entries = json_ld_entries(soup)
@@ -69,8 +81,15 @@ def analyze_html(html: str, *, gravatar_checker: Any = "default") -> Dict[str, A
     meta = soup.find("meta", attrs={"name": re.compile(r"^description$", re.I)})
     robots = soup.find("meta", attrs={"name": re.compile(r"^robots$", re.I)})
     canonical = soup.find("link", rel="canonical")
+    signals = extract_page_structure_signals(soup, entries, gravatar_checker=gravatar_checker)
+    schema = signals.get("schema") or {}
+    h1 = soup.find("h1")
     return {
-        "signals": extract_page_structure_signals(soup, entries, gravatar_checker=gravatar_checker),
+        "signals": signals,
+        # What the page is and which of its own schema types contradict that: the SAME function the audit rule uses.
+        "page_type": page_schema_verdict(html, (schema.get("page_level_types") or []) + (schema.get("main_entity_types") or [])),
+        "schema_sources": schema_sources(soup),
+        "h1": re.sub(r"\s+", " ", h1.get_text(" ", strip=True))[:200] if h1 else None,
         "graph": nodes,
         "invalid_json_ld_blocks": sum(1 for _r, _s, ok in entries if not ok),
         "meta_description": (meta.get("content") or "").strip() if meta else None,

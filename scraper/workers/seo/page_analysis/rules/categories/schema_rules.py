@@ -10,6 +10,7 @@ from ..structure_checks import (
     check_invalid_schema_types, is_article_page, wordpress_post_decision,
 )
 from shared.seo_rules_version import SEO_RULES_VERSION
+from shared.page_schema_type import page_schema_verdict, shared_rule_enabled
 try:  # scraper/shared (the crawler's package); the bare path when run from inside scraper/
     from scraper.shared.organization_entities import assess_structured_data, is_organization, is_person, source_label
 except ImportError:  # pragma: no cover
@@ -990,11 +991,51 @@ class InvalidSchemaTypeRule(BaseSEORuleV2):
     rule_id = "invalid_schema_type"
     rule_no = 104
     category = "Schema"
-    severity = "high"
-    description = "Detects schema types that don't match the page's detected content type"
+    severity = "medium"
+    description = "Detects schema types that don't match what the page is"
+
+    @staticmethod
+    def _impact(types, page_display):
+        described = "an article" if any(t == "Article" or t.endswith(("Article", "Posting")) for t in types) else f"a {types[0]}"
+        return (f"This markup describes the page as {described}, but it is a {page_display} page. "
+                f"The correct type helps search engines understand it.")
+
+    def _shared_evaluate(self, normalized, signals, job_id, project_id, url):
+        """The same decision the AI Agent makes on the live page (shared/page_schema_type.py)."""
+        schema = signals.get("schema") or {}
+        v = page_schema_verdict(normalized.get("raw_html") or "",
+                                (schema.get("page_level_types") or []) + (schema.get("main_entity_types") or []))
+        if not v["report"]:
+            return []
+        listed, suggested = ", ".join(v["wrong_types"]), " + ".join(v["recommended"])
+        return [self.create_issue(
+            job_id, project_id, url,
+            f"Schema type doesn't match page: {listed} on a {v['label'].lower()}",
+            f"Found: {listed} | Page type: {v['label']}",
+            f"Use {suggested}",
+            data_key="structured_data",
+            data_path="structured_data.invalid_type",
+            impact=self._impact(v["wrong_types"], re.sub(r"\s+page$", "", v["label"].lower())),
+            recommendation=f"Replace {listed} with {suggested}.",
+            context={
+                "invalid_types": v["wrong_types"],
+                "invalid_type": v["wrong_types"][0],
+                "page_type": v["type"],
+                "confidence": v["confidence"],
+                "reason": v["reason"],
+                "needs_review": v["needs_review"],
+                "manual_reason": v["manual_reason"],
+                "page_level_types": schema.get("page_level_types") or [],
+                "main_entity_types": schema.get("main_entity_types") or [],
+                "suggested": v["recommended"][0],
+                "rules_version": SEO_RULES_VERSION,
+            },
+        )]
 
     def evaluate(self, normalized, job_id, project_id, url):
         signals = normalized.get("page_structure_signals") or {}
+        if shared_rule_enabled(project_id) and signals.get("version") and not signals.get("error") and normalized.get("raw_html"):
+            return self._shared_evaluate(normalized, signals, job_id, project_id, url)
         if not signals.get("version") or signals.get("error"):
             # Page crawled before rules {SEO_RULES_VERSION}: old logic until it is re-crawled.
             return self._legacy_evaluate(normalized, job_id, project_id, url)
@@ -1015,13 +1056,12 @@ class InvalidSchemaTypeRule(BaseSEORuleV2):
         schema = signals.get("schema") or {}
         return [self.create_issue(
             job_id, project_id, url,
-            f"Invalid schema type for {page_display} page: {listed}",
+            f"Schema type doesn't match page: {listed} on a {page_display} page",
             f"Found: {listed} | Page type: {page_display}",
             f"Use schema appropriate for {page_display} pages (e.g., {suggested})",
             data_key="structured_data",
             data_path="structured_data.invalid_type",
-            impact=(f"Declaring the page as {listed} on a {page_display} page confuses search engines "
-                    f"about page intent and may cause incorrect rich result eligibility."),
+            impact=self._impact(invalid, page_display),
             recommendation=f"Replace the page-level {listed} schema with a type that fits a {page_display} page.",
             context={
                 "invalid_types": invalid,
@@ -1067,15 +1107,12 @@ class InvalidSchemaTypeRule(BaseSEORuleV2):
             if invalid_type in not_applicable and invalid_type not in UNIVERSAL_SCHEMAS:
                 issues.append(self.create_issue(
                     job_id, project_id, url,
-                    f"Invalid {invalid_type} schema on {page_display} page",
+                    f"Schema type doesn't match page: {invalid_type} on a {page_display} page",
                     f"Found: {invalid_type} | Page type: {page_display}",
                     f"Use schema appropriate for {page_display} pages (e.g., {suggested})",
                     data_key="structured_data",
                     data_path=f"structured_data.{invalid_type.lower()}",
-                    impact=(
-                        f"Using {invalid_type} schema on a {page_display} page confuses "
-                        f"search engines about page intent and may cause incorrect rich result eligibility."
-                    ),
+                    impact=self._impact([invalid_type], page_display),
                     recommendation=(
                         f"Remove {invalid_type} schema from this {page_display} page "
                         f"and add the appropriate schema type instead."
