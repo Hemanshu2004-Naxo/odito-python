@@ -134,6 +134,12 @@ async def page_structure_signals(request: PageStructureRequest):
         return PageStructureResponse(success=False, error="analysis_failed", message="The page could not be analyzed")
 
 
+@router.get("/api/page-type-status")
+def page_type_status():
+    """The backend's startup check asks this: a worker without page types answers 404. Reads no page."""
+    return {"success": True, "page_types": callable(page_schema_verdict)}
+
+
 class OrganizationEntitiesRequest(BaseModel):
     urls: List[str]
     bypass_cache: bool = True

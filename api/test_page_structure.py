@@ -6,7 +6,7 @@ import asyncio
 import os
 import unittest
 
-from api.page_structure import PageStructureRequest, collect, with_cache_bust, CACHE_BUST_PARAM
+from api.page_structure import PageStructureRequest, collect, router, with_cache_bust, CACHE_BUST_PARAM
 from api.safe_fetch import FetchError
 
 FIXTURES = os.path.normpath(os.path.join(os.path.dirname(__file__), '..', '..', 'test-fixtures', 'author-schema-fix'))
@@ -18,6 +18,11 @@ def read(name):
 
 
 class PageStructureTests(unittest.TestCase):
+    def test_page_type_status_says_page_types_are_available(self):
+        paths = {r.path: r for r in router.routes}
+        self.assertIn('/api/page-type-status', paths)
+        self.assertEqual(paths['/api/page-type-status'].endpoint(), {'success': True, 'page_types': True})
+
     def test_cache_bust_replaces_old_param(self):
         u = with_cache_bust('https://a.test/p/?x=1&odito_verify=5', now=2)
         self.assertEqual(u, f'https://a.test/p/?x=1&{CACHE_BUST_PARAM}=2000')
