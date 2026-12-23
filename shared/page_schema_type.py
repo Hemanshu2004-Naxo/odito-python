@@ -168,6 +168,7 @@ def classify_page(html: str) -> Dict[str, Any]:
                        manual='shop_page' if shop else 'blog_index')
 
     # 2. name + content
+    on_wordpress_page = 'page' in cls or any(c.startswith('page-id-') for c in cls)
     policy = _hits(_POLICY_BODY, text)
     if named(_POLICY_NAME):
         if policy >= 3:
@@ -181,7 +182,9 @@ def classify_page(html: str) -> Dict[str, Any]:
         return _result('contact', 'medium', 'The heading says contact, but no form, phone or email was found.')
 
     about_body = bool(_ABOUT_BODY.search(text))
-    if named(_ABOUT_STRONG_NAME) or (named(_ABOUT_NAME) and about_body):
+    # "About Us" as the first section heading says it too, when the main heading is a slogan ("A Digital Marketing Company ...")
+    about_led = bool(f['subheads'] and re.fullmatch(r'about( us)?', f['subheads'][0], re.I)) and about_body
+    if about_led or named(_ABOUT_STRONG_NAME) or (named(_ABOUT_NAME) and about_body):
         return _result('about', 'high' if about_body else 'medium',
                        'The heading and the text describe the company itself.' if about_body else 'The heading says it is about the company.')
 
@@ -194,7 +197,8 @@ def classify_page(html: str) -> Dict[str, Any]:
     if f['cards'] >= 3 and (named(_LISTING_NAME) or named(_BLOG_LIST_NAME)):
         blog = named(_BLOG_LIST_NAME)
         return _result('collection', 'medium', 'The page lists blog posts that link to their own pages.' if blog else 'The page is a list of items that link to their own pages.',
-                       manual='blog_index' if blog else None)
+                       # an ordinary WordPress page that shows posts can be changed like any other page
+                       manual='blog_index' if blog and not on_wordpress_page else None)
 
     offers = _hits(_SERVICE_BODY, text)
     sub_service = any(re.search(r'\bservices?\b', s, re.I) for s in f['subheads']) or bool(re.search(r'\bservices (&|and) pricing\b', text, re.I))
@@ -215,7 +219,6 @@ def classify_page(html: str) -> Dict[str, Any]:
         return _result('pricing', 'medium', 'The heading says pricing and the page shows plan prices.')
 
     # 3. a site without WordPress markers: a dated, signed text is an article
-    on_wordpress_page = 'page' in cls or any(c.startswith('page-id-') for c in cls)
     if not on_wordpress_page and f['words'] >= 250 and f['article_parts'] and _DATE_LINE.search(text):
         return _result('article', 'medium', 'The page is a longer text with a date and an author line.')
 

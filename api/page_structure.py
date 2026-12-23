@@ -28,6 +28,7 @@ from scraper.shared.json_ld import parse_json_ld_entries
 from scraper.shared.page_structure_signals import extract_page_structure_signals
 from scraper.shared.organization_entities import detect_organization_entities, sourced_nodes_from_soup
 from shared.page_schema_type import page_schema_verdict
+from shared.service_facts import service_facts
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -84,10 +85,13 @@ def analyze_html(html: str, *, gravatar_checker: Any = "default") -> Dict[str, A
     signals = extract_page_structure_signals(soup, entries, gravatar_checker=gravatar_checker)
     schema = signals.get("schema") or {}
     h1 = soup.find("h1")
+    # What the page is and which of its own schema types contradict that: the SAME function the audit rule uses.
+    page_type = page_schema_verdict(html, (schema.get("page_level_types") or []) + (schema.get("main_entity_types") or []))
     return {
         "signals": signals,
-        # What the page is and which of its own schema types contradict that: the SAME function the audit rule uses.
-        "page_type": page_schema_verdict(html, (schema.get("page_level_types") or []) + (schema.get("main_entity_types") or [])),
+        "page_type": page_type,
+        # a service page's own words about its service (name, description, area), for the Service schema node
+        "service": service_facts(html) if page_type["type"] == "service" else None,
         "schema_sources": schema_sources(soup),
         "h1": re.sub(r"\s+", " ", h1.get_text(" ", strip=True))[:200] if h1 else None,
         "graph": nodes,

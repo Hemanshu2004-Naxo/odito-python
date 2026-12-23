@@ -62,7 +62,9 @@ class ClassifyTests(unittest.TestCase):
         self.assertEqual(self.kind(page('Blog', '', cls='blog'), 'collection')['manual_reason'], 'blog_index')
         self.assertEqual(self.kind(page('Shop', '', cls='archive woocommerce-shop'), 'collection')['manual_reason'], 'shop_page')
         cards = '<article><h2>a</h2></article>' * 4
-        self.assertEqual(self.kind(page('SEO Blog', cards), 'collection')['manual_reason'], 'blog_index')
+        # an ordinary WordPress page that lists posts can be changed; a list WordPress builds itself cannot
+        self.assertIsNone(self.kind(page('SEO Blog', cards, cls='page page-id-5'), 'collection')['manual_reason'])
+        self.assertEqual(self.kind(page('SEO Blog', cards, cls='x'), 'collection')['manual_reason'], 'blog_index')
         self.kind(page('Red shoe', '<form class="cart"></form>', cls='single-product'), 'product', 'high')
 
     def test_priced_test_page_is_a_service_that_needs_review(self):
